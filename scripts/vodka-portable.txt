@@ -1,0 +1,1 @@
+Vodka-NR portable mode. Keep this marker beside vodka-launcher.exe to store launcher preferences in the extracted folder.
