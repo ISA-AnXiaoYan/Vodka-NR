@@ -210,7 +210,7 @@ static UNTOLD_SENDS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::ato
 /// the uploads into title texture objects, the sends to copies in the
 /// card's memory with the card copies between host copies, the tile
 /// mappings of reserved buffers taken out (`crate::sparse`), and the
-/// layer's passes over the picture the title presents (`crate::dlssnr`,
+/// layer's passes over the picture the title presents (`crate::dlss::nr`,
 /// `crate::host::Host::run_own_over_picture`).
 pub(crate) const SEND_READBACK: usize = 0;
 pub(crate) const SEND_EVENT_TEXTURES: usize = 1;

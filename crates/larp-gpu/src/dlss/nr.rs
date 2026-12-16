@@ -1,27 +1,19 @@
 //! NVIDIA DLSS 5 neural rendering ("DLSS-NR") on the title's finished
-//! picture: experimental, off unless asked for (`LARP_NR=1`, or
-//! `neural_rendering = on` in `settings.ini`).
+//! picture. Experimental and off by default. Enable via F10 or the launcher.
 //!
-//! NVIDIA has published no SDK for it. What is here is the NGX feature the
-//! public headers only name as reserved (`NVSDK_NGX_Feature_Reserved18`),
-//! driven with the parameter names the open-source community integrations
-//! found its model to read (OptiScaler's DLSS-NR forks, GPL-3.0: the names
-//! are the model's own; nothing of those projects is copied). It was tried
-//! on one card (a GeForce RTX 5080, SDR and HDR10, at each model
-//! resolution, with NVIDIA's 310.8 and 310.9.16 models): every refusal is
-//! logged with NGX's result and ends neural rendering for the run, leaving
-//! the picture as the title made it.
+//! Adapted from bangforyourbuck-sudo (VODKA #479, 27e8bae), with the
+//! capability and debounce design from somacoder (#272, f83fb8d). Based on
+//! work by Git-Uzair and morphberry, HDR by Giuseppe Barchetta and
+//! resolution scaling by Jx275. GPL-3.0.
 //!
-//! The model is NVIDIA's `nvngx_dlssnr.dll`, which the layer neither ships
-//! nor downloads. NGX looks for it beside the program, then in each folder
-//! `crate::dlss` hands it (the model folder, `LARP_DLSS_PATH`, and any
-//! Reflex 2 latewarp folder); it is used only if every copy there has a
-//! valid Authenticode signature made with NVIDIA Corporation's certificate.
-//! A modified model (the builds that open it to cards NVIDIA does not offer
-//! it on) has none and is refused, as is one signed by anyone else; the
-//! layer does not get around the driver's own checks either. Whether the
-//! feature is made is the driver's answer: at the time of writing, GeForce
-//! RTX 50 cards only.
+//! Feature 18 is reserved in the public NGX headers. The parameter names
+//! come from the community integrations and may change with the driver.
+//!
+//! Native Windows, GeForce RTX only. Every copy of nvngx_dlssnr.dll on
+//! NGX's search path must be Authenticode-signed by NVIDIA Corporation.
+//! Prefer the signed model when NGX reports support. The separate openNR
+//! backend accepts only the pinned build in dlss-nr-compat, outside NGX's
+//! folders (larpcity/larp#3157, @Git-Uzair, @morphberry, @clshortfuse).
 //!
 //! It runs at the title's present ([`present`], from `Host::present`), on
 //! the picture the title hands to the display, before frame generation
@@ -34,20 +26,18 @@
 //! compute flight of the title's in the air too, and marked so that its
 //! later compute work goes behind it, since the picture and the guides
 //! may be made there (`Host::run_own_over_picture`). It holds the picture
-//! until it has run (`dlssnr/shader.hlsl` does the colour work):
+//! until it has run (`nr/shader.hlsl` does the colour work):
 //!
 //! - a pass of ours makes the "proxy" the model is shown: the picture as
 //!   8-bit, display-encoded colour at the model's working size ([`scale`]:
-//!   the whole size, or three quarters or half of each side, which leaves
-//!   the model about a half or a quarter of the pixels). An HDR10 picture is
+//!   100%, 75%, 50% or 25% of each side). An HDR10 picture is
 //!   brought to linear light relative to the paper white and pressed into
 //!   the proxy's range by one hue-keeping scalar;
 //! - the model is evaluated on the proxy;
 //! - a second pass lays the model's answer on the picture at its own size
-//!   and in its own encoding, into a texture of ours that is copied back
-//!   over the title's picture: nothing after it knows the picture was
-//!   changed. Where the picture is what the model was shown (SDR, the
-//!   model at full size) the picture becomes the model's answer; where it
+//!   and in its own encoding, into a private presentation texture. The
+//!   title's image is never a copy destination. Where the source matches
+//!   the proxy (full-size SDR), we use the model's answer. Where the source
 //!   is finer or brighter than that (the model worked smaller, or an HDR
 //!   highlight was pressed into the proxy), the model's change is laid on
 //!   as a ratio of each channel's light, so the picture keeps its own
@@ -58,11 +48,15 @@
 //! goes through the model). A floating-point HDR picture (scRGB) is shown
 //! as it is; the title presents HDR10.
 
+mod runtime;
+mod timing;
+
+use crate::resource::HostTexture;
 use std::any::Any;
-use std::ffi::c_void;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -70,19 +64,15 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::Interface;
 
-use crate::dlss::{Map, Ngx, Params, succeeded};
+use crate::dlss::{Map, succeeded};
 use crate::host::{Host, transition};
 
 /// `NVSDK_NGX_Feature_Reserved18` (`nvsdk_ngx_defs.h`): neural rendering.
 const NGX_FEATURE_NEURAL_RENDERING: i32 = 18;
 
-/// The model, NVIDIA's own file.
-const RUNTIME: &str = "nvngx_dlssnr.dll";
-
 /// The state the proxy is in between lists: read by the model.
 const PROXY_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-/// The state the model's answer and the resolved picture are in between
-/// lists: written by the model and by our resolve.
+/// The model output rests in UAV state. The presentation surface rests in COMMON.
 const OUTPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
 /// The proxy's and the model's format: the one the model was seen to take.
@@ -96,100 +86,46 @@ const MAX_RATIO: f32 = 2.0;
 /// Evaluations NGX refuses in a row before neural rendering is given up.
 const GIVE_UP_AFTER: u32 = 8;
 
-/// Override from the settings: 0 = unset (the environment's), 1 = off, 2 = on.
-static ASKED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
-/// The working scale asked by the settings, as an `f32`'s bits; 0 for
-/// none (the environment's, `LARP_NR_SCALE`; else the whole size).
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(0);
-/// Why neural rendering is off for the rest of the run, once it is.
+// Only settings.ini drives these choices. No shader preparation inputs,
+// polling, global search path changes or environment overrides.
+// Zero is off, one is waiting for the runtime check. Values above one
+// identify a specific activation, so a late probe cannot undo an F10 edit.
+const PENDING: u64 = 1;
+static ASKED_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+static NEEDS_CLEANUP: AtomicBool = AtomicBool::new(false);
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
-
+static ACTIVE_SCALE: AtomicU32 = AtomicU32::new(0);
+static BUSY: AtomicU64 = AtomicU64::new(0);
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NOT_THIS_PICTURE: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static FEATURES: AtomicU64 = AtomicU64::new(0);
 
-/// Only the comparison session sets this variable. Ignore repeated commands
-/// so the user's F10 changes remain effective. No setting is written to disk.
-fn sample_session() {
-    use std::time::{Duration, Instant};
-    static CONTROL: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-    let Some(path) = CONTROL.get_or_init(|| {
-        std::env::var_os("VODKA_NR_BENCHMARK").filter(|v| !v.is_empty()).map(Into::into)
-    }) else { return };
-    static PREVIOUS: Mutex<(Option<Instant>, String, bool)> =
-        Mutex::new((None, String::new(), false));
-    let mut previous = held(&PREVIOUS);
-    if previous.2 || previous.0.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
-        return;
-    }
-    previous.0 = Some(Instant::now());
-    if let Ok(line) = std::fs::read_to_string(path) {
-        let command = line.trim();
-        if command != previous.1 {
-            match command {
-                "off" => ask(Some(false)),
-                "75" | "100" => {
-                    ask_scale(Some(if command == "75" { 0.75 } else { 1.0 }));
-                    ask(Some(true));
-                }
-                "finish" => previous.2 = true,
-                _ => return,
-            }
-            previous.1 = command.to_owned();
-            tracing::info!(command, "DLSS neural rendering: comparison");
-        }
-    }
-    tracing::info!(
-        enabled = asked() && GIVEN_UP.get().is_none(),
-        scale_percent = (scale() * 100.0) as u32,
-        evaluated = EVALUATED.load(Relaxed),
-        failed = FAILED.load(Relaxed),
-        skipped = NO_INPUTS.load(Relaxed) + NOT_THIS_PICTURE.load(Relaxed),
-        "DLSS neural rendering: sample"
-    );
-}
-
 fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// A switch of the environment's: on, off, or neither said.
-fn flag(text: &str) -> Option<bool> {
-    match text.trim().to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Some(true),
-        "0" | "off" | "false" | "no" => Some(false),
-        _ => None,
+pub fn ask(on: Option<bool>) {
+    if on.unwrap_or(false) {
+        let _ = EPOCH.compare_exchange(0, PENDING, Relaxed, Relaxed);
+    } else {
+        EPOCH.store(0, Relaxed);
+        ACTIVE_SCALE.store(0, Relaxed);
     }
 }
 
-/// Neural rendering asked on or off by the settings (`None`: as the
-/// environment says, `LARP_NR`; off without it). Taken at the next present.
-pub fn ask(on: Option<bool>) {
-    ASKED_OVERRIDE.store(
-        match on {
-            None => 0,
-            Some(false) => 1,
-            Some(true) => 2,
-        },
-        Relaxed,
-    );
+pub fn asked() -> bool {
+    EPOCH.load(Relaxed) != 0
 }
 
-pub fn asked() -> bool {
-    match ASKED_OVERRIDE.load(Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            static ENV: OnceLock<bool> = OnceLock::new();
-            *ENV.get_or_init(|| {
-                std::env::var("LARP_NR")
-                    .ok()
-                    .and_then(|v| flag(&v))
-                    .unwrap_or(false)
-            })
-        }
+/// The dispatch path only needs an atomic read. Never verify a DLL or ask
+/// the driver from a dispatch, a settings query or offline preparation.
+pub(crate) fn epoch() -> u64 {
+    match EPOCH.load(Relaxed) {
+        0 | PENDING => 0,
+        active => active,
     }
 }
 
@@ -198,12 +134,13 @@ pub fn asked() -> bool {
 pub fn ask_scale(scale: Option<f64>) {
     let bits = scale
         .filter(|v| v.is_finite())
-        .map_or(0, |v| nearest_scale(v as f32).to_bits());
+        .map_or(1.0, |v| nearest_scale(v as f32))
+        .to_bits();
     ASKED_SCALE.store(bits, Relaxed);
 }
 
-/// The scales offered: the whole size, three quarters, a half.
-pub const SCALES: [f32; 3] = [1.0, 0.75, 0.5];
+/// Fractions of each output dimension, largest first to break ties.
+pub const SCALES: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
 
 fn nearest_scale(v: f32) -> f32 {
     let mut best = SCALES[0];
@@ -215,33 +152,38 @@ fn nearest_scale(v: f32) -> f32 {
     best
 }
 
-/// The model's working scale now.
 pub fn scale() -> f32 {
-    match ASKED_SCALE.load(Relaxed) {
-        0 => {
-            static ENV: OnceLock<f32> = OnceLock::new();
-            *ENV.get_or_init(|| {
-                std::env::var("LARP_NR_SCALE")
-                    .ok()
-                    .and_then(|v| parse_scale(&v))
-                    .unwrap_or(1.0)
-            })
-        }
-        bits => f32::from_bits(bits),
-    }
+    f32::from_bits(ASKED_SCALE.load(Relaxed))
 }
 
-/// A scale as text: a part (`0.5`), a percentage (`50%`) or `full`.
-fn parse_scale(text: &str) -> Option<f32> {
-    let t = text.trim().to_ascii_lowercase();
-    let v = match t.as_str() {
-        "full" | "native" => 1.0,
-        t => match t.strip_suffix('%') {
-            Some(pct) => pct.trim().parse::<f32>().ok()? / 100.0,
-            None => t.parse::<f32>().ok()?,
-        },
-    };
-    (v.is_finite() && v > 0.0).then(|| nearest_scale(v))
+/// Keep using the current feature while a sequence of scale edits settles.
+struct Resolution {
+    applied: f32,
+    pending: Option<(f32, Instant)>,
+}
+
+impl Resolution {
+    fn new(applied: f32) -> Self {
+        Self {
+            applied,
+            pending: None,
+        }
+    }
+
+    fn update(&mut self, requested: f32, now: Instant) -> f32 {
+        const DEBOUNCE: Duration = Duration::from_millis(250);
+        match self.pending {
+            _ if requested == self.applied => self.pending = None,
+            Some((value, since)) if value == requested => {
+                if now.duration_since(since) >= DEBOUNCE {
+                    self.applied = value;
+                    self.pending = None;
+                }
+            }
+            _ => self.pending = Some((requested, now)),
+        }
+        self.applied
+    }
 }
 
 /// The model's working size for a picture of `size` at `scale`: even, and
@@ -254,10 +196,7 @@ fn work_size(size: [u32; 2], scale: f32) -> [u32; 2] {
     [side(size[0]), side(size[1])]
 }
 
-/// What the model is told to do with the picture. The names and the
-/// values at rest are the model's own defaults as the community
-/// integrations give them; only the intensity is the user's
-/// (`LARP_NR_INTENSITY`, 0 to 1).
+/// Model defaults shared by creation and evaluation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Tuning {
     preset: u32,
@@ -280,25 +219,6 @@ impl Tuning {
         auto_mask: true,
     };
 
-    /// The defaults with the intensity `text` names, where it names one.
-    fn with_intensity(text: Option<&str>) -> Tuning {
-        let intensity = text
-            .and_then(|t| t.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .map_or(Tuning::DEFAULT.intensity, |v| v.clamp(0.0, 1.0));
-        Tuning {
-            intensity,
-            ..Tuning::DEFAULT
-        }
-    }
-
-    fn get() -> Tuning {
-        static TUNING: OnceLock<Tuning> = OnceLock::new();
-        *TUNING.get_or_init(|| {
-            Tuning::with_intensity(std::env::var("LARP_NR_INTENSITY").ok().as_deref())
-        })
-    }
-
     /// Read by the model when the feature is made, and given again at
     /// every evaluation.
     fn set(&self, map: &Map) {
@@ -311,100 +231,59 @@ impl Tuning {
     }
 }
 
-/// Whose certificate the model's file must be signed with.
-const SIGNER: &str = "NVIDIA Corporation";
+fn feature_creation_error(result: u32) -> String {
+    format!("NR {result:#x}. Check driver and Get Runtimes")
+}
 
-/// The folders NGX may load the model from, in the order it looks in them:
-/// the program's own, then those `crate::dlss` hands it
-/// ([`crate::dlss::search_folders`]), each once (Windows paths, so letter
-/// case does not tell two apart).
-fn search_folders(program: Option<PathBuf>, ngx: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
-    let mut folders: Vec<PathBuf> = Vec::new();
-    for folder in program.into_iter().chain(ngx) {
-        let same = |f: &PathBuf| f.as_os_str().eq_ignore_ascii_case(folder.as_os_str());
-        if !folders.iter().any(same) {
-            folders.push(folder);
-        }
+fn failure_status(why: &str) -> String {
+    // One 74-column F10 row. Long driver errors remain in the local log.
+    let message = format!("{why}. Restart to retry.");
+    if message.chars().count() <= 74 {
+        message
+    } else {
+        "Unavailable. See local log for details. Restart to retry.".into()
     }
-    folders
 }
 
-/// Where the model's file is, if NGX can find one and every copy it may
-/// load is NVIDIA's, validly signed ([`SIGNER`]): the first in NGX's order
-/// ([`search_folders`]), which is the one it loads. Looked for once.
-fn runtime() -> &'static Result<PathBuf, String> {
-    static RUNTIME_AT: OnceLock<Result<PathBuf, String>> = OnceLock::new();
-    RUNTIME_AT.get_or_init(|| {
-        let folders = search_folders(
-            std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)),
-            crate::dlss::search_folders().iter().map(PathBuf::from),
-        );
-        let copies: Vec<PathBuf> =
-            folders.iter().map(|f| f.join(RUNTIME)).filter(|p| p.is_file()).collect();
-        // A modified model, or one signed by anyone but NVIDIA, is not
-        // used, and not passed over for a good copy in the other folder
-        // either: NGX might load it.
-        for copy in &copies {
-            crate::streamline::verify_signed_by(copy, SIGNER)?;
-        }
-        copies.into_iter().next().ok_or_else(|| {
-            let looked: Vec<String> = folders.iter().map(|f| f.display().to_string()).collect();
-            format!(
-                "{RUNTIME} not found (looked in {}); it comes with a DLSS 5 game, the layer does not download it",
-                if looked.is_empty() { "no folder".to_owned() } else { looked.join(", ") }
-            )
-        })
-    })
-}
-
-/// Whether neural rendering is asked for and nothing known stands against
-/// it: NGX is up, the model's file is there and signed, and no refusal
-/// ended it. The frame's depth and motion vectors are gathered for it
-/// then ([`crate::dlssfg::dispatched`]).
-pub(crate) fn wanted() -> bool {
-    asked() && GIVEN_UP.get().is_none() && crate::dlss::ngx().is_some() && runtime().is_ok()
-}
-
-/// How it stands, for the settings menu.
+/// The latest frame determines status. A cumulative count cannot establish
+/// that a new resolution or a resumed scene actually evaluated.
 pub fn status() -> String {
-    if let Some(why) = GIVEN_UP.get() {
-        return format!("本次运行已停用：{why}。");
-    }
     if !asked() {
         return String::new();
     }
-    if crate::dlss::ngx().is_none() {
-        return "不可用：需要已初始化 NGX 的 NVIDIA 显卡。".to_owned();
+    if let Some(why) = GIVEN_UP.get() {
+        return failure_status(why);
     }
-    if let Err(why) = runtime() {
-        return format!("不可用：{why}。");
+    if !crate::dlss::on() {
+        return "Enable DLSS, FSR or XeSS upscaling to use Neural Rendering.".into();
     }
-    let evaluated = EVALUATED.load(Relaxed);
-    if evaluated > 0 {
-        format!(
-            "运行中 {}%{}，已处理 {evaluated} 帧，跳过 {} 帧，失败 {} 帧。",
-            (scale() * 100.0) as u32,
-            if crate::hdr::hdr_active() {
-                ", HDR10"
-            } else {
-                ""
-            },
-            NO_INPUTS.load(Relaxed) + NOT_THIS_PICTURE.load(Relaxed),
-            FAILED.load(Relaxed)
-        )
-    } else {
-        "已开启，等待深度和运动矢量。需启用 DLSS、FSR 或 XeSS。"
-            .to_owned()
+    let applied = f32::from_bits(ACTIVE_SCALE.load(Relaxed));
+    if applied == 0.0 {
+        return "Waiting for depth and motion vectors from DLSS, FSR or XeSS.".into();
     }
+    let mut text = format!("Active at {}.", scale_name(applied));
+    let requested = scale();
+    if requested != applied {
+        text.push_str(&format!(" Pending {}.", scale_name(requested)));
+    }
+    text
 }
 
-#[cfg(test)]
 fn scale_name(scale: f32) -> String {
     format!("{:.0}% resolution", scale.min(1.0) * 100.0)
 }
 
+/// Keep the saved preference, but require fresh guides when upscaling resumes.
+fn suspend() {
+    let _ = EPOCH.fetch_update(Relaxed, Relaxed, |current| {
+        (current > PENDING).then_some(PENDING)
+    });
+    ACTIVE_SCALE.store(0, Relaxed);
+}
+
 /// Ends neural rendering for the run, saying why once.
 fn give_up(why: String) {
+    suspend();
     if GIVEN_UP.set(why.clone()).is_ok() {
         tracing::warn!("DLSS neural rendering: off for the rest of the run: {why}");
     }
@@ -453,9 +332,25 @@ fn picture(resource: DXGI_FORMAT, hdr: bool) -> Option<Picture> {
     })
 }
 
-/// Whether shaders on the host can read `format` and write it through a
-/// typed unordered access view.
-fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+fn valid_surface(
+    desc: &D3D12_RESOURCE_DESC,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    kind: Picture,
+) -> bool {
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Width == u64::from(size[0])
+        && desc.Height == size[1]
+        && size.into_iter().all(|side| side >= 64)
+        && desc.MipLevels == 1
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count == 1
+        && desc.SampleDesc.Quality == 0
+        && desc.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 == 0
+        && format == kind.store
+}
+
+fn usable(device: &ID3D12Device, format: DXGI_FORMAT, store: bool, sample: bool) -> bool {
     let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
         Format: format,
         ..Default::default()
@@ -469,8 +364,32 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
         )
     };
     asked.is_ok()
-        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
-        && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
+        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0 != 0
+        && (!sample || support.Support1.0 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE.0 != 0)
+        && (!store
+            || (support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+                && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0))
+}
+
+fn fits_budget(memory: Option<[u64; 4]>, size: [u32; 2], work: [u32; 2]) -> bool {
+    // Lower bound for the two proxy-sized textures and full-size resolve.
+    // NGX can still refuse creation if its own allocations do not fit.
+    let Some([budget, used, ..]) = memory else {
+        return false;
+    };
+    let pixels = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
+    budget.saturating_sub(used)
+        >= pixels(size)
+            .saturating_mul(4)
+            .saturating_add(pixels(work).saturating_mul(8))
+}
+
+fn fresh_dispatch(serial: u64, last: u64) -> bool {
+    serial != 0 && serial != last
+}
+
+fn slot_available(next: u64, finished: u64) -> bool {
+    next.saturating_sub(u64::from(VIEW_RING)) <= finished
 }
 
 /// A motion vector scale as the upscalers take it: 0 says none, which is 1.
@@ -497,8 +416,7 @@ fn guide_region(used: [u32; 2], texture: [u32; 2]) -> [u32; 2] {
 
 /// The NGX feature and the map it is made and evaluated with.
 struct Feature {
-    handle: usize,
-    params: usize,
+    inner: Arc<runtime::Feature>,
     /// Our fence's value behind the list that made it: evaluated only on
     /// lists that run after that one has finished.
     made_at: u64,
@@ -506,38 +424,12 @@ struct Feature {
     fresh: bool,
 }
 
-// SAFETY: a handle and a map of NGX's, used under `crate::dlss::lock`.
-unsafe impl Send for Feature {}
-
-impl Drop for Feature {
-    fn drop(&mut self) {
-        let Some(ngx) = crate::dlss::ngx() else {
-            return;
-        };
-        let _held = crate::dlss::lock();
-        // SAFETY: a handle and a map from the core; no list that names
-        // them is still to run (dropped only behind our fence).
-        unsafe {
-            if self.handle != 0 {
-                let result = (ngx.release)(self.handle as *mut c_void);
-                if !succeeded(result) {
-                    tracing::warn!(
-                        result = format_args!("{result:#x}"),
-                        "DLSS neural rendering: the feature could not be released"
-                    );
-                }
-            }
-            (ngx.destroy)(self.params as *mut Params);
-        }
-    }
-}
-
 /// Our three textures: the proxy the model is shown and what it gives,
 /// at its working size, and the resolved picture at the picture's.
 struct Textures {
     proxy: ID3D12Resource,
     model: ID3D12Resource,
-    resolved: ID3D12Resource,
+    resolved: Arc<HostTexture>,
 }
 
 /// What the textures and the feature are made for: made again when any of
@@ -549,7 +441,7 @@ struct Made {
     picture: Picture,
 }
 
-/// Our compute passes (`dlssnr/shader.hlsl`): the root signature, the
+/// Our compute passes (`nr/shader.hlsl`): the root signature, the
 /// pipeline and a ring of descriptors.
 #[derive(Clone)]
 struct Pass {
@@ -562,7 +454,7 @@ struct Pass {
     step: u32,
 }
 
-const SHADER: &str = include_str!("dlssnr/shader.hlsl");
+const SHADER: &str = include_str!("nr/shader.hlsl");
 
 /// The shader's constants, as its `Params`.
 #[repr(C)]
@@ -788,7 +680,7 @@ impl Pass {
     }
 }
 
-/// A title texture a list of ours reads or writes, held until that list
+/// A title texture a list of ours reads, held until that list
 /// has run (the title may let go of it before then), and let go of then
 /// the way the host lets go of what its lists name ([`crate::host::retire`]).
 struct Held(Option<ID3D12Resource>);
@@ -819,11 +711,15 @@ struct State {
     /// Our passes, made at the first frame.
     pass: Option<Pass>,
     textures: Option<Textures>,
+    session: Option<Arc<runtime::Backend>>,
     feature: Option<Feature>,
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn Any + Send>)>,
     /// The dispatch whose inputs were last evaluated with.
     last_serial: u64,
+    epoch: u64,
+    resolution: Resolution,
+    timer: Option<timing::Timer>,
     /// The last present was not evaluated: the model's history is not of
     /// the frame before this one.
     gap: bool,
@@ -834,6 +730,16 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn reap_completed<T>(finished: u64, retiring: &mut Vec<(u64, T)>) -> Option<u64> {
+    // D3D12 reports device removal as UINT64_MAX. No work can be inferred
+    // complete, including timestamp readbacks and command allocator reuse.
+    if finished == u64::MAX {
+        return None;
+    }
+    retiring.retain(|(value, _)| *value > finished);
+    Some(finished)
+}
 
 impl State {
     fn new(host: &Host) -> Option<State> {
@@ -850,9 +756,13 @@ impl State {
             made_for: None,
             pass: None,
             textures: None,
+            session: None,
             feature: None,
             retiring: Vec::new(),
             last_serial: 0,
+            epoch: epoch(),
+            resolution: Resolution::new(scale()),
+            timer: timing::Timer::new(host),
             gap: true,
             failures: 0,
         })
@@ -862,7 +772,14 @@ impl State {
     fn reap(&mut self) -> u64 {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        let Some(finished) = reap_completed(finished, &mut self.retiring) else {
+            crate::host::fail(format_args!(
+                "DLSS neural rendering: device removed while checking the submission fence"
+            ));
+        };
+        if let Some(timer) = &mut self.timer {
+            timer.reap(finished);
+        }
         finished
     }
 
@@ -1003,24 +920,14 @@ fn texture(
 
 /// A map of the core's for the feature, with what the model reads when the
 /// feature is made: its size, its tuning, and no interface or mask inputs.
-fn creation_map(ngx: &Ngx, [width, height]: [u32; 2], tuning: &Tuning) -> Result<Map, String> {
-    let mut params = std::ptr::null_mut();
-    // SAFETY: the export; it writes the map's pointer, which is the caller's to destroy.
-    let result = unsafe { (ngx.capability)(&mut params) };
-    if !succeeded(result) || params.is_null() {
-        return Err(format!("NGX gave no parameter map ({result:#x})"));
-    }
-    let map = Map {
-        params,
-        layout: ngx.layout,
-    };
+fn configure_creation(map: &Map, [width, height]: [u32; 2], tuning: &Tuning) {
     map.set_u32(c"DLSSNR.Enabled", 1);
     map.set_u32(c"DLSSNR.Width", width);
     map.set_u32(c"DLSSNR.Height", height);
     map.set_u32(c"CreationNodeMask", 1);
     map.set_u32(c"VisibilityNodeMask", 1);
     map.set_u32(c"DLSSNR.Hint.Render.Preset", tuning.preset);
-    tuning.set(&map);
+    tuning.set(map);
     map.set_u32(c"DLSSNR.UICorrection", 1);
     for name in [
         c"DLSSNR.ControlMask",
@@ -1046,7 +953,6 @@ fn creation_map(ngx: &Ngx, [width, height]: [u32; 2], tuning: &Tuning) -> Result
     ] {
         map.set_u32(name, 0);
     }
-    Ok(map)
 }
 
 /// What one evaluation is given.
@@ -1134,29 +1040,91 @@ fn release(state: &mut Option<State>) {
     }
 }
 
-/// The title presents `shown`, a picture of `size` the swap chain shows in
-/// `format`: where neural rendering is on and the frame has its guides,
-/// the picture is the model's from here on. Called before anything reads
-/// the picture for the present.
+/// Called under the presenter lock. All consumers submit their reads to
+/// the graphics queue before the next resolve can overwrite this surface.
+/// Each consumer retains the resource to its own fence, including when
+/// the next present changes dimensions or disables NR.
 pub(crate) fn present(
     host: &Host,
-    shown: &crate::resource::HostTexture,
+    shown: &HostTexture,
     size: [u32; 2],
     format: DXGI_FORMAT,
-) {
-    sample_session();
+) -> Option<Arc<HostTexture>> {
+    if !asked() || GIVEN_UP.get().is_some() || !crate::dlss::on() {
+        if epoch() != 0 {
+            suspend();
+        }
+        if NEEDS_CLEANUP.load(Relaxed) {
+            let mut state = held(&STATE);
+            release(&mut state);
+            if state.is_none() {
+                crate::dlssfg::release_nr_inputs();
+                NEEDS_CLEANUP.store(false, Relaxed);
+            }
+        }
+        return None;
+    }
+    if epoch() == 0 {
+        if let Err(reason) = runtime::check(host) {
+            give_up(reason.to_owned());
+            return None;
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(PENDING + 1);
+        EPOCH
+            .compare_exchange(PENDING, NEXT.fetch_add(1, Relaxed), Relaxed, Relaxed)
+            .ok()?;
+    }
+    let _zone = larp_tracy::zone!("neural rendering: present");
     let mut guard = held(&STATE);
-    if !wanted() {
-        release(&mut guard);
+    let mut enhanced = None;
+    let start = Instant::now();
+    evaluate(host, shown, size, format, &mut guard, &mut enhanced);
+    NEEDS_CLEANUP.store(true, Relaxed);
+    let applied = if enhanced.is_some() {
+        guard.as_ref().map_or(0, |s| s.resolution.applied.to_bits())
+    } else {
+        0
+    };
+    ACTIVE_SCALE.store(applied, Relaxed);
+    if !asked() {
+        enhanced = None;
+        ACTIVE_SCALE.store(0, Relaxed);
+    }
+    if let Some(s) = guard.as_ref() {
+        let count = EVALUATED.load(Relaxed);
+        if enhanced.is_some() && (count == 1 || count.is_multiple_of(300)) {
+            tracing::debug!(
+                serial = s.last_serial,
+                evaluated = count,
+                no_guides = NO_INPUTS.load(Relaxed),
+                unsupported = NOT_THIS_PICTURE.load(Relaxed),
+                busy = BUSY.load(Relaxed),
+                failures = FAILED.load(Relaxed),
+                cpu_submit_us = start.elapsed().as_micros() as u64,
+                "DLSS neural rendering: local submission statistics"
+            );
+        }
+    }
+    enhanced
+}
+
+fn evaluate(
+    host: &Host,
+    shown: &HostTexture,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    guard: &mut Option<State>,
+    enhanced: &mut Option<Arc<HostTexture>>,
+) {
+    let current = epoch();
+    if current == 0 {
         return;
     }
-    let Some(ngx) = crate::dlss::ngx() else {
+    let inputs = crate::dlssfg::peek_for_nr(current);
+    if guard.is_none() && inputs.is_none() {
+        NO_INPUTS.fetch_add(1, Relaxed);
         return;
-    };
-    let _zone = larp_tracy::zone!("neural rendering: present");
-    // Read even where this picture is not evaluated: a frame's inputs are
-    // not left for a later one.
-    let inputs = crate::dlssfg::peek_for_nr();
+    }
     if guard.is_none() {
         *guard = State::new(host);
     }
@@ -1165,24 +1133,28 @@ pub(crate) fn present(
         return;
     };
     s.reap();
+    if s.epoch != current {
+        s.epoch = current;
+        s.gap = true;
+    }
+    let applied = s.resolution.update(scale(), Instant::now());
     let aside = |s: &mut State, counter: &AtomicU64| {
-        // Counted from the first frame evaluated: the loading screens and
-        // menus before it have no guides, and would swamp the count.
-        if EVALUATED.load(Relaxed) > 0 {
-            counter.fetch_add(1, Relaxed);
-        }
+        counter.fetch_add(1, Relaxed);
         s.gap = true;
     };
-    let Some(inputs) = inputs.filter(|i| i.serial != s.last_serial) else {
+    let Some(inputs) = inputs.filter(|i| fresh_dispatch(i.serial, s.last_serial)) else {
         return aside(s, &NO_INPUTS);
     };
     s.last_serial = inputs.serial;
     // SAFETY: a live resource.
     let desc = unsafe { shown.texture.GetDesc() };
     let hdr = crate::hdr::hdr_active();
-    let kind = picture(desc.Format, hdr).filter(|p| usable(&host.device, p.store));
-    let Some(kind) = kind.filter(|_| {
-        desc.MipLevels == 1 && desc.DepthOrArraySize == 1 && desc.SampleDesc.Count == 1
+    let kind = picture(desc.Format, hdr).filter(|p| valid_surface(&desc, size, format, *p));
+    let Some(kind) = kind.filter(|p| {
+        s.made_for.is_some_and(|m| m.picture == *p)
+            || (usable(&host.device, p.view, false, false)
+                && usable(&host.device, p.store, true, false)
+                && usable(&host.device, PROXY_FORMAT, true, true))
     }) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -1203,8 +1175,8 @@ pub(crate) fn present(
             Err(why) => return give_up(why),
         }
     }
-    let tuning = Tuning::get();
-    let work = work_size(size, scale());
+    let tuning = Tuning::DEFAULT;
+    let work = work_size(size, applied);
     let made = Made {
         size,
         work,
@@ -1214,12 +1186,19 @@ pub(crate) fn present(
         // Another picture or working size: the feature and the textures
         // are made again.
         s.retire_made();
+        s.reap();
+        if !fits_budget(host.video_memory(), size, work) {
+            return give_up("Insufficient local GPU memory for Neural Rendering".to_owned());
+        }
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let textures = (|| {
             Ok::<_, String>(Textures {
                 proxy: texture(host, work, PROXY_FORMAT, uav, PROXY_REST)?,
                 model: texture(host, work, PROXY_FORMAT, uav, OUTPUT_REST)?,
-                resolved: texture(host, size, kind.store, uav, OUTPUT_REST)?,
+                resolved: Arc::new(HostTexture::own(
+                    texture(host, size, kind.store, uav, D3D12_RESOURCE_STATE_COMMON)?,
+                    D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                )),
             })
         })();
         match textures {
@@ -1233,41 +1212,35 @@ pub(crate) fn present(
     if s.feature.is_none() {
         // Made on a list of its own: it is evaluated only once that list
         // has run, so this frame is shown as it is.
-        let map = match creation_map(ngx, work, &tuning) {
-            Ok(map) => map,
-            Err(why) => return give_up(why),
+        if s.session.is_none() {
+            match runtime::Backend::open(host) {
+                Ok(session) => s.session = Some(Arc::new(session)),
+                Err(why) => return give_up(why),
+            }
+        }
+        let mut inner = match runtime::Feature::prepare(s.session.as_ref().unwrap(), |map| {
+            configure_creation(map, work, &tuning)
+        }) {
+            Ok(feature) => feature,
+            Err(why) => return give_up(why.into()),
         };
         host.log_video_memory("right before the DLSS neural rendering feature is made");
-        let mut handle = std::ptr::null_mut();
         let mut result = 0;
-        let ran = s.run(host, |list| {
-            let _held = crate::dlss::lock();
-            // SAFETY: an open list of ours, a map of the core's and its out pointer.
-            result = unsafe {
-                (ngx.create)(
-                    list.as_raw(),
-                    NGX_FEATURE_NEURAL_RENDERING,
-                    map.params,
-                    &mut handle,
-                )
-            };
-        });
+        let ran = s.run(host, |list| result = inner.create(list));
         host.log_video_memory("right after the DLSS neural rendering feature is made");
         // (Dropped behind the list that may name it: the map and, if one
         // was made, the feature.)
         let feature = Feature {
-            handle: handle as usize,
-            params: map.params as usize,
+            inner: Arc::new(inner),
             made_at: s.sent,
             fresh: true,
         };
-        if !ran || !succeeded(result) || handle.is_null() {
+        if !ran || !succeeded(result) || !feature.inner.created() {
             s.retire(Box::new(feature));
-            return give_up(if ran {
-                format!(
-                    "NGX did not make the feature ({result:#x}): the driver or the card does not offer DLSS 5 neural \
-                     rendering to this program (GeForce RTX 50 and a current driver are needed)"
-                )
+            return give_up(if result == runtime::OUT_OF_DATE {
+                runtime::UPDATE.into()
+            } else if ran {
+                feature_creation_error(result)
             } else {
                 "the list that makes the feature did not run".to_owned()
             });
@@ -1287,10 +1260,10 @@ pub(crate) fn present(
     }
     let finished = s.reap();
     let next = s.sent + 1;
-    if next > u64::from(VIEW_RING) && finished < next - u64::from(VIEW_RING) {
+    if !slot_available(next, finished) {
         // This frame's views take the slot of the list sent `VIEW_RING`
         // lists before it, which has not run yet.
-        return aside(s, &NO_INPUTS);
+        return aside(s, &BUSY);
     }
     let (Some(feature), Some(textures)) = (s.feature.as_ref(), s.textures.as_ref()) else {
         return;
@@ -1309,13 +1282,7 @@ pub(crate) fn present(
     let Some(pass) = s.pass.clone() else {
         return;
     };
-    let (handle, map) = (
-        feature.handle as *const c_void,
-        Map {
-            params: feature.params as *mut Params,
-            layout: ngx.layout,
-        },
-    );
+    let inner = feature.inner.clone();
     let frame = Frame {
         textures: &textures,
         inputs: &inputs,
@@ -1329,16 +1296,23 @@ pub(crate) fn present(
         same_size: u32::from(work == size),
         src: size,
         work,
-        white: crate::hdr::paper_white(),
+        white: crate::hdr::scene_paper_white(),
         max_ratio: MAX_RATIO,
         pad: [0.0; 2],
     };
     // Each frame's descriptors in a slot of the ring of its own.
     let slot = (next % u64::from(VIEW_RING)) as u32 * VIEWS_PER_FRAME;
-    let (proxy, model, resolved) = (&textures.proxy, &textures.model, &textures.resolved);
+    let (proxy, model, resolved) = (&textures.proxy, &textures.model, &textures.resolved.texture);
     let picture_view = Some((&shown.texture, kind.view));
     let mut result = None;
+    let mut timer = s.timer.take();
+    let sample = timer
+        .as_ref()
+        .filter(|t| t.idle() && EVALUATED.load(Relaxed).is_multiple_of(300));
     let ran = s.run(host, |list| {
+        if let Some(t) = sample {
+            t.mark(list, 0);
+        }
         let (read, unread) =
             crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
         // SAFETY: an open list of ours; the title's picture, bracketed to
@@ -1364,14 +1338,13 @@ pub(crate) fn present(
                 PROXY_REST,
             )]);
         }
-        let evaluated = {
-            let _held = crate::dlss::lock();
-            set_evaluation(&map, &frame, &tuning);
-            // SAFETY: an open list of ours, the feature and its map; the
-            // resources the map names are live and at rest, and kept until
-            // the list has run.
-            unsafe { (ngx.evaluate)(list.as_raw(), handle, map.params, std::ptr::null()) }
-        };
+        if let Some(t) = sample {
+            t.mark(list, 1);
+        }
+        let evaluated = inner.evaluate(list, |map| set_evaluation(map, &frame, &tuning));
+        if let Some(t) = sample {
+            t.mark(list, 2);
+        }
         result = Some(evaluated);
         let ok = succeeded(evaluated);
         // SAFETY: as above. NGX's evaluation set state of its own on the
@@ -1379,7 +1352,10 @@ pub(crate) fn present(
         unsafe {
             if ok {
                 let read_back = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                list.ResourceBarrier(&[transition(model, OUTPUT_REST, read_back)]);
+                list.ResourceBarrier(&[
+                    transition(model, OUTPUT_REST, read_back),
+                    transition(resolved, D3D12_RESOURCE_STATE_COMMON, OUTPUT_REST),
+                ]);
                 pass.dispatch(
                     list,
                     slot + 4,
@@ -1397,26 +1373,25 @@ pub(crate) fn present(
                 );
                 list.ResourceBarrier(&[
                     transition(model, read_back, OUTPUT_REST),
-                    transition(resolved, OUTPUT_REST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(resolved, OUTPUT_REST, D3D12_RESOURCE_STATE_COMMON),
                 ]);
             }
             crate::barriers::record_textures(list, &unread);
-            if ok {
-                let (write, unwrite) =
-                    crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_DEST);
-                crate::barriers::record_textures(list, &write);
-                list.CopyResource(&shown.texture, resolved);
-                crate::barriers::record_textures(list, &unwrite);
-                list.ResourceBarrier(&[transition(
-                    resolved,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    OUTPUT_REST,
-                )]);
-            }
+        }
+        if let Some(t) = sample {
+            t.mark(list, 3);
         }
     });
+    if ran
+        && sample.is_some()
+        && let Some(t) = &mut timer
+    {
+        t.submitted(s.sent, inputs.serial);
+    }
+    s.timer = timer;
     match result {
         Some(code) if ran && succeeded(code) => {
+            *enhanced = Some(textures.resolved.clone());
             EVALUATED.fetch_add(1, Relaxed);
             s.failures = 0;
             s.gap = false;
@@ -1443,7 +1418,9 @@ pub(crate) fn present(
                     "DLSS neural rendering: NGX refused an evaluation; the frame is shown as it is"
                 );
             }
-            if s.failures >= GIVE_UP_AFTER {
+            if refused == Some(runtime::OUT_OF_DATE) {
+                give_up(runtime::UPDATE.into());
+            } else if s.failures >= GIVE_UP_AFTER {
                 give_up(match refused {
                     Some(code) => {
                         format!("NGX refused {GIVE_UP_AFTER} evaluations in a row (last {code:#x})")
@@ -1454,7 +1431,7 @@ pub(crate) fn present(
         }
     }
     // Until that list has run: the frame's guides, our textures, and the
-    // title's picture it reads and writes.
+    // unmodified title picture it reads.
     s.retire(Box::new((
         inputs.hold,
         inputs.depth,
@@ -1481,33 +1458,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flags_read_on_off_and_nothing_else() {
-        for on in ["1", "on", " ON ", "true", "yes"] {
-            assert_eq!(flag(on), Some(true), "{on}");
-        }
-        for off in ["0", "off", "False", "no"] {
-            assert_eq!(flag(off), Some(false), "{off}");
-        }
-        assert_eq!(flag(""), None);
-        assert_eq!(flag("2"), None);
+    fn repeated_presents_cannot_evaluate_the_same_guides() {
+        assert!(!fresh_dispatch(0, 1));
+        assert!(!fresh_dispatch(7, 7));
+        assert!(fresh_dispatch(8, 7));
     }
 
     #[test]
-    fn intensity_is_clamped_and_defaults_to_full() {
-        assert_eq!(Tuning::with_intensity(None), Tuning::DEFAULT);
-        assert_eq!(Tuning::with_intensity(Some("0.5")).intensity, 0.5);
-        assert_eq!(Tuning::with_intensity(Some(" 3 ")).intensity, 1.0);
-        assert_eq!(Tuning::with_intensity(Some("-1")).intensity, 0.0);
-        assert_eq!(Tuning::with_intensity(Some("NaN")).intensity, 1.0);
-        assert_eq!(Tuning::with_intensity(Some("strong")).intensity, 1.0);
-        // Only the intensity is the user's.
+    fn removed_device_never_retires_work_or_returns_a_reusable_fence() {
+        let mut retiring = vec![(1, "feature"), (2, "textures")];
+        assert_eq!(reap_completed(u64::MAX, &mut retiring), None);
+        assert_eq!(retiring, [(1, "feature"), (2, "textures")]);
+        assert_eq!(reap_completed(1, &mut retiring), Some(1));
+        assert_eq!(retiring, [(2, "textures")]);
         assert_eq!(
-            Tuning {
-                intensity: 1.0,
-                ..Tuning::with_intensity(Some("0.25"))
-            },
-            Tuning::DEFAULT
+            reap_completed(u64::MAX - 1, &mut retiring),
+            Some(u64::MAX - 1)
         );
+        assert!(retiring.is_empty());
+    }
+
+    #[test]
+    fn descriptor_reuse_waits_for_the_actual_fence() {
+        let n = u64::from(VIEW_RING);
+        assert!(slot_available(n, 0));
+        assert!(!slot_available(n + 1, 0));
+        assert!(slot_available(n + 1, 1));
+        assert!(!slot_available(2 * n + 1, n));
+    }
+
+    #[test]
+    fn bad_surfaces_and_insufficient_budget_bypass_the_model() {
+        let size = [1920, 1080];
+        let kind = picture(PROXY_FORMAT, false).unwrap();
+        let mut desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1920,
+            Height: 1080,
+            MipLevels: 1,
+            DepthOrArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Format: PROXY_FORMAT,
+            ..Default::default()
+        };
+        assert!(valid_surface(&desc, size, PROXY_FORMAT, kind));
+        assert!(!valid_surface(&desc, [1280, 720], PROXY_FORMAT, kind));
+        assert!(!valid_surface(&desc, size, DXGI_FORMAT(24), kind));
+        for height in [0, 1, 63] {
+            let tiny = D3D12_RESOURCE_DESC { Height: height, ..desc };
+            assert!(!valid_surface(&tiny, [1920, height], PROXY_FORMAT, kind));
+        }
+        desc.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        assert!(!valid_surface(&desc, size, PROXY_FORMAT, kind));
+        assert!(!fits_budget(None, size, size));
+        assert!(!fits_budget(Some([4, 8, 0, 0]), size, size));
+        assert!(fits_budget(Some([1 << 30, 0, 0, 0]), size, size));
     }
 
     #[test]
@@ -1529,8 +1537,7 @@ mod tests {
                 (format, format, false, false)
             );
         }
-        // An sRGB view decodes itself; what is written back is the same
-        // bytes in the plain format, which a copy takes to the picture.
+        // An sRGB view decodes itself. Resolve to a plain UNORM texture.
         let kind = picture(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, false).unwrap();
         assert_eq!(
             (kind.view, kind.store, kind.srgb_view),
@@ -1580,26 +1587,38 @@ mod tests {
     }
 
     #[test]
-    fn scales_are_read_as_parts_percentages_or_full_and_snap_to_those_offered() {
-        assert_eq!(parse_scale("full"), Some(1.0));
-        assert_eq!(parse_scale(" Native "), Some(1.0));
-        assert_eq!(parse_scale("50%"), Some(0.5));
-        assert_eq!(parse_scale("75 %"), Some(0.75));
-        assert_eq!(parse_scale("0.75"), Some(0.75));
-        assert_eq!(parse_scale("0.6"), Some(0.5));
-        assert_eq!(parse_scale("0.7"), Some(0.75));
-        assert_eq!(parse_scale("2"), Some(1.0));
-        assert_eq!(parse_scale("0.1"), Some(0.5));
-        assert_eq!(parse_scale("0"), None);
-        assert_eq!(parse_scale("-1"), None);
-        assert_eq!(parse_scale("half"), None);
-        assert_eq!(parse_scale("NaN"), None);
-        ask_scale(Some(0.5));
-        assert_eq!(scale(), 0.5);
-        ask_scale(Some(0.8));
-        assert_eq!(scale(), 0.75);
-        ask_scale(Some(f64::NAN));
-        ask_scale(None);
+    fn quarter_scale_keeps_even_dimensions_and_the_model_minimum() {
+        assert_eq!(nearest_scale(0.25), 0.25);
+        assert_eq!(nearest_scale(0.375), 0.5);
+        assert_eq!(work_size([1920, 1080], 0.25), [480, 270]);
+        assert_eq!(work_size([1366, 768], 0.25), [342, 192]);
+        assert_eq!(work_size([320, 180], 0.25), [80, 64]);
+        assert_eq!(work_size([64, 64], 0.25), [64, 64]);
+    }
+
+    #[test]
+    fn scale_edits_coalesce_and_cancel() {
+        let t = Instant::now();
+        let mut r = Resolution::new(1.0);
+        let mut set = |ms, v| r.update(v, t + Duration::from_millis(ms));
+        assert_eq!(set(0, 0.75), 1.0);
+        assert_eq!(set(100, 0.5), 1.0);
+        assert_eq!(set(349, 0.5), 1.0);
+        assert_eq!(set(350, 0.5), 0.5);
+        assert_eq!(set(400, 1.0), 0.5);
+        assert_eq!(set(500, 0.5), 0.5);
+        assert_eq!(set(800, 1.0), 0.5);
+    }
+
+    #[test]
+    fn feature_rejection_keeps_the_code_and_guidance_in_one_f10_row() {
+        let message = failure_status(&feature_creation_error(0xbad00001));
+        assert_eq!(
+            message,
+            "NR 0xbad00001. Check driver and Get Runtimes. Restart to retry."
+        );
+        assert!(message.chars().count() <= 74);
+        assert!(failure_status(&"x".repeat(56)).contains("local log"));
     }
 
     #[test]
@@ -1607,6 +1626,7 @@ mod tests {
         assert_eq!(scale_name(1.0), "100% resolution");
         assert_eq!(scale_name(0.75), "75% resolution");
         assert_eq!(scale_name(0.5), "50% resolution");
+        assert_eq!(scale_name(0.25), "25% resolution");
     }
 
     #[test]
@@ -1639,65 +1659,21 @@ mod tests {
     }
 
     #[test]
-    fn asked_follows_the_settings_over_the_environment() {
+    fn disabled_by_default_and_reset_does_not_request_guides() {
+        assert!(!asked());
+        assert_eq!(scale(), 1.0);
+        assert_eq!(epoch(), 0);
         ask(Some(true));
         assert!(asked());
-        ask(Some(false));
-        assert!(!asked());
+        assert_eq!(epoch(), 0, "no probe has passed");
+        EPOCH.store(PENDING + 1, Relaxed);
+        ACTIVE_SCALE.store(0.75_f32.to_bits(), Relaxed);
+        suspend();
+        assert!(asked(), "disabling the upscaler preserves the preference");
+        assert_eq!(epoch(), 0, "stale guides cannot be reused");
+        assert_eq!(ACTIVE_SCALE.load(Relaxed), 0);
         ask(None);
-    }
-
-    #[test]
-    fn the_model_is_looked_for_beside_the_program_first_and_in_each_folder_once() {
-        let program = PathBuf::from(r"C:\game");
-        let model = PathBuf::from(r"C:\game\dlss");
-        let latewarp = PathBuf::from(r"C:\ProgramData\NVIDIA\NGX\models\latewarp\1");
-        assert_eq!(
-            search_folders(Some(program.clone()), [model.clone(), latewarp.clone()]),
-            [program.clone(), model.clone(), latewarp.clone()]
-        );
-        assert_eq!(
-            search_folders(Some(program.clone()), [PathBuf::from(r"c:\GAME"), model.clone()]),
-            [program.clone(), model.clone()]
-        );
-        assert_eq!(search_folders(None, [model.clone()]), [model]);
-        assert!(search_folders(None, []).is_empty());
-    }
-
-    #[test]
-    fn a_valid_signature_counts_only_with_the_signers_certificate() {
-        // Files with an embedded signature of Microsoft's on most Windows
-        // machines. GitHub's runners have them, so there the test must run;
-        // elsewhere, with none of them, there is nothing to try.
-        let candidates = [
-            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-            r"C:\Program Files\PowerShell\7\pwsh.exe",
-        ];
-        let Some(file) = candidates
-            .iter()
-            .map(std::path::Path::new)
-            .find(|file| crate::streamline::verify_signature(file).is_ok())
-        else {
-            assert!(
-                std::env::var_os("GITHUB_ACTIONS").is_none(),
-                "none of {candidates:?} is validly signed here"
-            );
-            return;
-        };
-        assert_eq!(
-            crate::streamline::verify_signed_by(file, "Microsoft Corporation"),
-            Ok(())
-        );
-        let refused = crate::streamline::verify_signed_by(file, SIGNER).unwrap_err();
-        assert!(refused.contains("not NVIDIA Corporation"), "{refused}");
-    }
-
-    #[test]
-    fn an_unsigned_copy_is_refused() {
-        // Programs cargo builds, this test included, carry no signature.
-        let unsigned = std::env::current_exe().unwrap();
-        let refused = crate::streamline::verify_signed_by(&unsigned, SIGNER).unwrap_err();
-        assert!(refused.contains("is not validly signed"), "{refused}");
+        assert!(!asked());
+        assert_eq!(epoch(), 0);
     }
 }

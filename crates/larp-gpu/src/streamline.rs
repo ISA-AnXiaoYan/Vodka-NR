@@ -760,7 +760,7 @@ fn load(device: &ID3D12Device) -> Result<Api, String> {
 
 /// Checks the Authenticode signature of `path` (`WinVerifyTrust`, no
 /// prompt, no revocation lookup).
-pub(crate) fn verify_signature(path: &std::path::Path) -> Result<(), String> {
+fn verify_signature(path: &std::path::Path) -> Result<(), String> {
     verify(path, None)
 }
 
@@ -841,7 +841,9 @@ fn verify(path: &std::path::Path, signer: Option<&str>) -> Result<(), String> {
         state_action: 1, // WTD_STATEACTION_VERIFY
         state_data: std::ptr::null_mut(),
         url_reference: std::ptr::null(),
-        provider_flags: 0x10, // WTD_REVOCATION_CHECK_NONE
+        // NR verification must stay offline, including chain retrieval.
+        // Preserve Streamline's existing policy for its own components.
+        provider_flags: if signer.is_some() { 0x1010 } else { 0x10 }, // WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE
         ui_context: 0,
         signature_settings: std::ptr::null_mut(),
     };

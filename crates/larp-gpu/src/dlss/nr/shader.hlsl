@@ -1,4 +1,4 @@
-// DLSS 5 neural rendering's own passes (`crate::dlssnr`), compiled at start
+// DLSS 5 neural rendering's own passes (`crate::dlss::nr`), compiled on demand
 // like the sharpener's (`cs_5_1`).
 //
 // The model is shown an 8-bit, display-encoded picture at its working size:

@@ -2,60 +2,38 @@
 //! what it reads as in Chinese. Looked up by the exact English string, so a
 //! string not here is drawn as it is.
 
+/// Whether the overlay draws Chinese at all. The launcher passes its own
+/// language as `LARP_UI_LANG`; only Simplified Chinese turns this on, every
+/// other language keeps the English the title and the layer draw. Read once
+/// and kept, since it cannot change while the game runs.
+pub(crate) fn enabled() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var("LARP_UI_LANG").is_ok_and(|v| {
+                let v = v.trim().to_ascii_lowercase();
+                v == "zh-cn" || v == "zh_cn" || v == "zh-hans"
+            });
+            ON.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
 /// The Chinese of `text`, where it is here.
 pub(crate) fn tr(text: &str) -> Option<&'static str> {
+    if !enabled() {
+        return None;
+    }
+    lookup(text)
+}
+
+fn lookup(text: &str) -> Option<&'static str> {
     Some(match text {
-        "Neural Rendering (DLSS 5)" => "神经渲染（DLSS 5）",
-        "Neural Rendering resolution" => "神经渲染分辨率",
-        "Experimental. NVIDIA's DLSS 5 model relights the finished picture, SDR or HDR10. GeForce RTX 50 only; needs NVIDIA's signed nvngx_dlssnr.dll (from a DLSS 5 game, not downloaded) in the dlss folder, and DLSS, FSR or XeSS upscaling. Costs frame time and VRAM." => {
-            "实验功能。DLSS 5 在帧生成前增强光照和材质，支持 SDR 和 HDR10。需要 RTX 50 系列、NVIDIA 签名的 NR 运行库和超分辨率。开启会增加显存和渲染耗时。"
-        }
-        "The resolution the DLSS 5 model works at, as a part of the picture's. 75% gives it about half the pixels and 50% a quarter, for less frame time; the picture keeps its own fine detail and takes the model's change, so lighting carries over better than the finest skin and texture detail." => {
-            "按输出宽高设置模型分辨率。75% 处理约一半像素，50% 处理四分之一。降低比例可节省时间，皮肤和纹理的细节增强也会减弱。"
-        }
-        "Compiling pipelines" => "正在编译管线",
-        "Render" => "渲染",
-        "1% low" => "1% 低帧率",
-        "0.1% low" => "0.1% 低帧率",
-        "longest" => "最长帧",
-        "busiest thread" => "最忙线程",
-        "shared" => "共享",
-        "pipelines" => "管线",
-        "compiling" => "编译中",
-        "heaps' free space" => "堆空闲空间",
-        "named by no pool" => "未归入任何池",
-        "the smaller ones" => "其他较小项",
-        "DXGI budget" => "DXGI 预算",
-        "frame warp" => "帧变换",
-        "input age" => "输入延迟",
-        "warp gpu" => "变换 GPU",
-        "calibrating" => "校准中",
-        // Settings and controls added or reworded in v0.7.0.
-        "First-person FOV" => "第一人称视野",
-        "Base horizontal field of view at 16:9. Zoom still works." => "设置 16:9 画面下的基础水平视野。仍可缩放。",
-        "Performance overlay size" => "性能面板大小",
-        "Resize the F9 performance overlay and its text. Large sizes shrink to fit the screen." => "调整 F9 性能面板和文字大小。超出屏幕时会自动缩小。",
-        "Left/Right adjust   Down reset   A/Enter save   B/Esc cancel" => "左/右调整   下重置   A/Enter 保存   B/Esc 取消",
-        "Game Default (TAAU) uses the game's upscaler. At 1920x1080 it renders at 1280x720. Select DLSS, FSR or XeSS to change the render scale." => "游戏默认使用 TAAU。输出 1920x1080 时以 1280x720 渲染。选择 DLSS、FSR 或 XeSS 可调整渲染比例。",
-        "Native uses DLAA with DLSS. Series S supports up to 2560x1440 (experimental). At 1920x1080, Quality renders at 1280x720." => "DLSS 原生模式使用 DLAA。Series S 最高支持 2560x1440（实验性）。输出 1920x1080 时，质量模式以 1280x720 渲染。",
-        "Could not save settings.ini. Check file access and try again." => "无法保存 settings.ini，请检查文件权限后重试。",
-        "W/S gas/brake or throttle, Shift/Ctrl lean or pitch, Space handbrake/boat jump, Q/E yaw, G gear. F5 toggles." => "W/S 加速、制动或调节油门，Shift/Ctrl 倾斜或俯仰，空格拉手刹或快艇跳跃，Q/E 偏航，G 收放起落架。F5 切换。",
-        "Inactive: Mouse & Keyboard disabled (LARP_MNK=0, Enabled=0, or invalid bindings.ini)." => "键鼠已停用。请检查 LARP_MNK、Enabled 和 bindings.ini。",
-        "Press key or Mouse1-5   Esc cancel   Delete clear" => "按键盘键或鼠标 1–5 键   Esc 取消   Delete 清除",
-        "Hold O for half RT. Add Alt (RightStickMouse) outside paired prompts or in vehicles. Top-row 9/0 lower/raise. Release O to reset. Free keys only." => "按住 O 半按 RT。在车内或非双扳机提示时加按 Alt。用主键盘 9/0 减小或增大力度，松开 O 重置。仅空闲键生效。",
-        "Hold U for half LT. Add Alt (RightStickMouse) outside paired prompts or in vehicles. Top-row 7/8 lower/raise. Release U to reset. Free keys only." => "按住 U 半按 LT。在车内或非双扳机提示时加按 Alt。用主键盘 7/8 减小或增大力度，松开 U 重置。仅空闲键生效。",
-        "Crouch / Gear (LS)" => "蹲下 / 起落架（LS）",
-        "Crouch on foot. Driving uses Shift/Ctrl to lean. In flight dedicated pitch keys take priority." => "步行时蹲下。驾驶时用 Shift/Ctrl 倾斜。飞行时优先使用专用俯仰键。",
-        "Horn" => "喇叭",
-        "Sound the horn while driving. Ctrl and Shift are reserved for leaning by default." => "驾驶时鸣笛。默认用 Ctrl 和 Shift 控制倾斜。",
-        "Aircraft Pitch Forward" => "飞机俯冲",
-        "Lower the nose. Bind both pitch directions to use forward/back for throttle." => "压低机头。绑定两个俯仰方向后，可用前进和后退键调节油门。",
-        "Aircraft Pitch Back" => "飞机拉起",
-        "Raise the nose. Clear either pitch direction to restore forward/back for pitch." => "抬高机头。清除任意一个俯仰方向的绑定，即可恢复用前进和后退键控制俯仰。",
-        "Aircraft Landing Gear (LS)" => "飞机起落架（LS）",
-        "Toggle landing gear while piloting. This key takes priority over Quick Throw." => "飞行时收放起落架。该按键优先于快速投掷。",
-        "Keyboard Right Stick up fallback. Hold the mouse right-stick modifier (default Alt) for full WASD in vehicles." => "用键盘模拟右摇杆向上。车内按住鼠标右摇杆修饰键（默认 Alt）即可使用完整的 WASD 控制。",
-        // ---- 拼出来的行：默认(值)、游戏(值)、当前：值 ----
+        // ---- Lines the settings system composes: default (value), title (value), now: value ----
         "title" => "游戏默认",
         "environment" => "环境固定",
         "borderless fullscreen" => "无边框全屏",
@@ -162,15 +140,23 @@ pub(crate) fn tr(text: &str) -> Option<&'static str> {
         }
         "Frame generator" => "帧生成器",
         "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside vodka.exe; takes effect on restart)." => {
-            "由谁在游戏帧之间生成画面：NVIDIA DLSS 帧生成（Streamline；RTX 40/50 或 MFG-Unlocker）、AMD FSR（任意显卡 2x）或 Intel XeSS（NVIDIA/AMD 上 2x，Intel Arc 上 2x-4x；需把 libxess_fg.dll 与 libxell.dll 放在 vodka.exe 旁的 xess\\ 目录；重启后生效）。"
+            "选择帧生成器。DLSS 需 RTX 40/50 或解锁器，FSR 支持 2x，XeSS 需对应运行库。重启后生效。"
         }
         "NVIDIA Reflex" => "NVIDIA Reflex",
         "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards." => {
             "驱动把每帧的游戏逻辑尽量推迟到显卡能接收该帧的时刻，手柄操作因此更快显现。增强模式还会让显卡保持最高频率。仅限 NVIDIA 显卡。"
         }
-        "Reflex 2 Frame Warp (Experimental)" => "Reflex 2 帧扭曲（实验性）",
-        "Experimental NVIDIA Reflex 2 Frame Warp (requires nvngx_latewarp.dll in dlss/ or streamline/). Warps each HUDless 3D frame to your latest camera aim right before display while keeping the HUD unwarped. Best in 1st-person at high FPS without Frame Gen. Off by default." => {
-            "实验性 NVIDIA Reflex 2 帧扭曲（需把 nvngx_latewarp.dll 放在 dlss/ 或 streamline/）。在显示前把每个无 HUD 的 3D 帧按最新视角重投影，HUD 保持不变。最适合高帧率、未开帧生成的第一人称。默认关闭。"
+        "Reflex 2 Frame Warp" => "Reflex 2 帧扭曲",
+        "Experimental. Warps the 3D view to your aim. RTX, nvngx_latewarp.dll and an upscaler. Alone or with DLSS FG, not FSR/XeSS FG. Off by default." => {
+            "实验性。按最新瞄准方向扭曲 3D 画面。需要 RTX、nvngx_latewarp.dll 与超分；可单独用，也可配合 DLSS 帧生成，不支持 FSR/XeSS 帧生成。默认关闭。"
+        }
+        "Frame Warp reach" => "帧扭曲幅度",
+        "Degrees Frame Warp may turn a frame (less in 3rd person, vehicles, low FPS). Above 1.9 leaves NGX's cleanest kernel: more edge smear." => {
+            "帧扭曲每帧最多可转动的角度（第三人称、载具中与低帧率时更小）。超过 1.9 会离开 NGX 最干净的核：边缘拖影更明显。"
+        }
+        "Rain Fix override (F10)" => "雨景修复覆盖（F10）",
+        "Default follows the launcher. On or Off overrides it immediately. Missions and cutscenes keep their own rain." => {
+            "默认跟随启动器。选开或关会立即覆盖。任务与过场保留它们自己的雨。"
         }
         "Texture detail" => "纹理细节",
         "Streamed textures one or two levels coarser than the title asks for, at every distance: each level down takes about three quarters off the nearest textures' memory on the card. For a card whose memory fills (the VRAM row of the panel, F9)." => {
@@ -260,8 +246,8 @@ pub(crate) fn tr(text: &str) -> Option<&'static str> {
             "可选自动冲刺模式：轻点（自动点按 A）、按住（按住 A）、点按/按住（标准 FPS 用 LS）。"
         }
         "Keyboard driving" => "键盘驾驶",
-        "W/S gas/brake, Shift/Ctrl lean, Space handbrake (boats keep jump), Q/E aircraft yaw. F5 toggles." => {
-            "W/S 油门/刹车，Shift/Ctrl 倾斜，Space 手刹（船只保留跳跃），Q/E 飞机偏航。F5 切换。"
+        "W/S gas/brake or throttle, Shift/Ctrl lean or pitch, Space handbrake/boat jump, Q/E yaw, G gear. F5 toggles." => {
+            "W/S 油门/刹车或推力，Shift/Ctrl 倾斜或俯仰，Space 手刹/船只跳跃，Q/E 偏航，G 起落架。F5 切换。"
         }
         "Vehicle auto-center" => "载具镜头自动回正",
         "Vehicle follow camera: auto (1.5s mouse hold), off (never), or on (stock). F8 cycles live." => {
@@ -269,18 +255,7 @@ pub(crate) fn tr(text: &str) -> Option<&'static str> {
         }
         "Native PC actions" => "原生 PC 操作",
         "Direct PC native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim." => {
-            "原生 PC 操作：滚轮切换武器，H 开关车灯，G 快速投掷，X 切换肩视角，Ctrl 下潜，右键在车内瞄准。"
-        }
-        "Automatic controller layout" => "自动适配手柄布局",
-        "Update the NVIDIA driver and relaunch the game" => "请更新 NVIDIA 驱动并重新启动游戏",
-        "Update Windows and restart the PC" => "请更新 Windows 并重启电脑",
-        "Enable hardware-accelerated GPU scheduling and reboot" => "请启用硬件加速 GPU 调度并重启电脑",
-        "No supported GPU found. Check the selected GPU and driver" => "未找到受支持的显卡，请检查显卡选择和驱动",
-        "Selected GPU unsupported. Verify the GPU in launcher.log" => "显卡不受支持，请在 launcher.log 核对显卡",
-        "Check the Streamline details in launcher.log" => "请查看 launcher.log 中的 Streamline 详情",
-        "missing" => "缺失",
-        "Adapt on-foot keys to the controller layout. Turn off to send the buttons you mapped." => {
-            "按手柄布局自动调整步行时的按键。关闭后使用你映射的按键。"
+            "直接调用 PC 原生操作：滚轮切换武器、H 车灯、G 快速投掷、X 肩视、Ctrl 下潜、右键车内瞄准。"
         }
         "Wheel weapon switch" => "滚轮切换武器",
         "Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected)." => {
@@ -308,7 +283,7 @@ pub(crate) fn tr(text: &str) -> Option<&'static str> {
             "键鼠未启用（请检查 bindings.ini 中的 Enabled=1 或语法）。"
         }
         "Rebind cancelled." => "已取消重新绑定。",
-        // ---- 未测试页：标题与页面说明 ----
+        // ---- Untested page: its title and page blurb ----
         "Read by the title; their effect on this host is not known." => "由游戏读取；它们在本机上的效果未知。",
         "Takes effect at once: the title makes its renderer's resources again." => {
             "立即生效：游戏会重新创建渲染器资源。"
@@ -321,8 +296,11 @@ pub(crate) fn tr(text: &str) -> Option<&'static str> {
         "the title's shaders are translated with it once, at start" => {
             "游戏着色器在启动时随之翻译一次"
         }
+        "a crash was reported after changing reflections during play" => {
+            "有报告称游戏中修改反射后会崩溃"
+        }
 
-        // ---- 未测试页：画质与几何 ----
+        // ---- Untested page: picture and geometry ----
         "Desired frame rate" => "期望帧率",
         "A frame rate the title keeps beside the cap; no reader of it was found." => {
             "游戏在帧率上限之外另设的帧率；未找到读取它的代码。"
@@ -432,7 +410,7 @@ pub(crate) fn tr(text: &str) -> Option<&'static str> {
         "Parallax occlusion quality" => "视差遮蔽质量",
         "Quality of parallax occlusion mapping." => "视差遮蔽贴图的质量。",
 
-        // ---- 未测试页：光追与阴影 ----
+        // ---- Untested page: rays and shadows ----
         "Ray-traced sun shadows" => "光追太阳阴影",
         "Ray-traced shadows of the sun." => "太阳的光线追踪阴影。",
         "Ray-traced local shadows" => "光追局部光源阴影",
@@ -462,7 +440,7 @@ pub(crate) fn tr(text: &str) -> Option<&'static str> {
         "Transfer queues" => "传输队列",
         "Lets the title use its transfer queues." => "允许游戏使用其传输队列。",
 
-        // ---- 未测试页：植被、载具与水体 ----
+        // ---- Untested page: foliage, vehicles and water ----
         "Tree quality" => "树木质量",
         "Quality of trees." => "树木的质量。",
         "Tree tessellation" => "树木曲面细分",
@@ -511,7 +489,7 @@ pub(crate) fn tr(text: &str) -> Option<&'static str> {
         "Texture level bias added by hand (below 0 sharper, above 0 blurrier)." => {
             "手动添加的纹理层级偏移（小于 0 更锐利，大于 0 更模糊）。"
         }
-        // ---- 控制页 ----
+        // ---- Controls page ----
         "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide" => {
             "上/下移动  左/右切换  Enter 编辑/改键  Esc 关闭  F10 隐藏"
         }
@@ -578,9 +556,9 @@ pub(crate) fn tr(text: &str) -> Option<&'static str> {
         "Xbox Left Bumper." => "Xbox 左肩键。",
         "Cover / Car Fire (RB)" => "掩体 / 车内射击（RB）",
         "Xbox Right Bumper." => "Xbox 右肩键。",
-        "Crouch / Horn (LS)" => "蹲下 / 喇叭（LS）",
-        "Xbox Left Stick click (crouch on foot, horn in vehicles, gear in aircraft)." => {
-            "按下 Xbox 左摇杆（步战蹲下、车内鸣笛、飞机起落架）。"
+        "Crouch / Gear (LS)" => "蹲下 / 起落架（LS）",
+        "Crouch on foot. Driving uses Shift/Ctrl to lean. In flight dedicated pitch keys take priority." => {
+            "步行时蹲下。驾驶时改用 Shift/Ctrl 倾斜。飞行中专用俯仰键优先。"
         }
         "Look Behind (RS)" => "向后看（RS）",
         "Xbox Right Stick click." => "按下 Xbox 右摇杆。",
@@ -588,12 +566,17 @@ pub(crate) fn tr(text: &str) -> Option<&'static str> {
         "1-button LS + RS press simultaneously." => "同时按下 LS 与 RS（单键模式）。",
         "Pause / Menu (Start)" => "暂停 / 菜单（Start）",
         "Open pause menu." => "打开暂停菜单。",
-        "Camera / Map (View)" => "镜头 / 地图（View）",
-        "Cycle camera distance or open map in aircraft." => "循环镜头距离，或在飞机中打开地图。",
+        "Map / View" => "地图 / View",
+        "Sends the View button to open the map. For Quick Navigation, hold D-Pad Down and press Space to cycle cameras. Press F7 for first-person view." => {
+            "发送 View 键打开地图。快捷导航时按住方向键下并点 Space 循环镜头。按 F7 切换第一人称视角。"
+        },
         "D-Pad Up (Phone)" => "方向键上（手机）",
         "D-Pad Up / Cellphone." => "方向键上 / 手机。",
         "D-Pad Down" => "方向键下",
         "D-Pad Down / Quick Navigation." => "方向键下 / 快捷导航。",
+        "Hold for Quick Navigation. Press Space while holding to cycle cameras." => {
+            "按住进入快捷导航；按住时点 Space 循环镜头。"
+        },
         "D-Pad Left" => "方向键左",
         "D-Pad Left / Vehicle Menu." => "方向键左 / 载具菜单。",
         "D-Pad Right / Interact" => "方向键右 / 交互",
@@ -635,8 +618,8 @@ pub(crate) fn tr(text: &str) -> Option<&'static str> {
             "NativeAim=1 时按住可用鼠标稳定控制 360 度右摇杆（接电线/撬锁/钓鱼）。"
         }
         "Right Stick Up (Minigame)" => "右摇杆上（小游戏）",
-        "Keyboard Right Stick up fallback (hotwiring/lockpicking; yields W/S back to Left Stick in vehicles)." => {
-            "键盘右摇杆上备选键（接电线/撬锁；车内 W/S 归左摇杆）。"
+        "Keyboard Right Stick up fallback. Hold the mouse right-stick modifier (default Alt) for full WASD in vehicles." => {
+            "键盘右摇杆上备选键。按住鼠标右摇杆修饰键（默认 Alt）可在载具中完整使用 WASD。"
         }
         "Right Stick Down (Minigame)" => "右摇杆下（小游戏）",
         "Keyboard Right Stick down fallback (hotwiring/lockpicking)." => {
@@ -650,46 +633,365 @@ pub(crate) fn tr(text: &str) -> Option<&'static str> {
         "Keyboard Right Stick right fallback (hotwiring/lockpicking)." => {
             "键盘右摇杆右备选键（接电线/撬锁）。"
         }
+        // ---- 0.7.0 settings the table did not have yet ----
+        "First-person FOV" => "第一人称视野",
+        "Base horizontal field of view at 16:9. Zoom still works." => {
+            "16:9 下的基础水平视野角，缩放依然有效。"
+        }
+        "Performance overlay size" => "性能浮层大小",
+        "Resize the F9 performance overlay and its text. Large sizes shrink to fit the screen." => {
+            "调整 F9 性能浮层及其文字的大小。尺寸过大时会自动缩小以适配屏幕。"
+        }
+        "Game Default (TAAU) uses the game's upscaler. At 1920x1080 it renders at 1280x720. Select DLSS, FSR or XeSS to change the render scale." => {
+            "游戏默认（TAAU）使用游戏自带的超分。1920x1080 下按 1280x720 渲染。选择 DLSS、FSR 或 XeSS 可改变渲染比例。"
+        }
+        "Native uses DLAA with DLSS. Series S supports up to 2560x1440 (experimental). At 1920x1080, Quality renders at 1280x720." => {
+            "原生模式在 DLSS 下使用 DLAA。Series S 最高支持 2560x1440（实验性）。1920x1080 下「质量」按 1280x720 渲染。"
+        }
+        "Game default" => "游戏默认",
+        "[Reset]" => "[重置]",
+
+        "XeSS frame generation is unavailable. Enable it at startup with libxess_fg.dll and libxell.dll installed." => {
+            "XeSS 帧生成不可用。请在装好 libxess_fg.dll 与 libxell.dll 后于启动时开启。"
+        }
+        "Paused while XeSS frame generation uses Intel XeLL." => "XeSS 帧生成使用 Intel XeLL 期间已暂停。",
+        // ---- Performance panel (F9) and the pipeline banner ----
+        "Compiling pipelines" => "正在编译管线",
+        "1% low" => "1% low 帧",
+        "0.1% low" => "0.1% low 帧",
+        "longest" => "最长帧",
+        "busiest thread" => "最忙线程",
+        "RAM" => "内存",
+        "VRAM" => "显存",
+        "DXGI budget" => "DXGI 预算",
+        "pipelines" => "管线",
+        "compiling" => "编译中",
+        "Render" => "渲染",
+        "shared" => "共享",
+        "alias pool, shared" => "别名池（共享）",
+        "named by no pool" => "未归池命名",
+        "fed graphics heap" => "已灌入图形堆",
+        "texture objects" => "纹理对象",
+        "streamed textures" => "流式纹理",
+        "heaps' free space" => "堆空闲空间",
+        "the smaller ones" => "其余小块",
+        "frame warp" => "帧变形",
+        "no latewarp DLL" => "无 latewarp DLL",
+        "calibrating" => "校准中",
+        "Reflex 2 ready" => "Reflex 2 就绪",
+        "input age" => "输入延迟",
+        "warp gpu" => "几何 GPU",
+        // ---- 0.7.1 rewrote these; the English above changed with it ----
+        "Automatic controller layout" => "自动手柄布局",
+        "Adapt on-foot keys to the controller layout. Turn off to send the buttons you mapped." => {
+            "按手柄布局调整步行按键。关闭后直接发送你映射的按键。"
+        }
+        "Hold O for half RT. Add Alt (RightStickMouse) outside paired prompts or in vehicles. Top-row 9/0 lower/raise. Release O to reset. Free keys only." => {
+            "按住 O 为半程 RT。在配对提示之外或载具中可再加 Alt（RightStickMouse）。顶排 9/0 降低/升高。松开 O 即还原。仅限空闲按键。"
+        }
+        "Hold U for half LT. Add Alt (RightStickMouse) outside paired prompts or in vehicles. Top-row 7/8 lower/raise. Release U to reset. Free keys only." => {
+            "按住 U 为半程 LT。在配对提示之外或载具中可再加 Alt（RightStickMouse）。顶排 7/8 降低/升高。松开 U 即还原。仅限空闲按键。"
+        }
+        "Horn" => "喇叭",
+        "Sound the horn while driving. Ctrl and Shift are reserved for leaning by default." => {
+            "驾驶时鸣笛。默认 Ctrl 与 Shift 预留给倾斜。"
+        }
+        "Aircraft Pitch Forward" => "飞机压机头（俯冲）",
+        "Lower the nose. Bind both pitch directions to use forward/back for throttle." => {
+            "压低机头。两个俯仰方向都绑定后，前进/后退键改用于推力。"
+        }
+        "Aircraft Pitch Back" => "飞机抬机头（拉升）",
+        "Raise the nose. Clear either pitch direction to restore forward/back for pitch." => {
+            "抬起机头。清除任一俯仰方向即可让前进/后退恢复俯仰用途。"
+        }
+        "Aircraft Landing Gear (LS)" => "飞机起落架（LS）",
+        "Toggle landing gear while piloting. This key takes priority over Quick Throw." => {
+            "驾驶飞机时切换起落架。该键优先于快速投掷。"
+        }
+        "Left/Right adjust   Down reset   A/Enter save   B/Esc cancel" => {
+            "左/右调整   ↓ 重置   A/Enter 保存   B/Esc 取消"
+        }
+        "Press key or Mouse1-5   Esc cancel   Delete clear" => {
+            "按下按键或 Mouse1-5   Esc 取消   Delete 清除"
+        }
+        "Inactive: Mouse & Keyboard disabled (LARP_MNK=0, Enabled=0, or invalid bindings.ini)." => {
+            "未启用：键鼠已禁用（LARP_MNK=0、Enabled=0 或 bindings.ini 格式错误）。"
+        }
+        "Could not save settings.ini. Check file access and try again." => {
+            "无法保存 settings.ini。请检查文件权限后重试。"
+        }
+        // ---- 0.7.3: neural rendering, its two settings and its status notes ----
+        "Neural Rendering (DLSS 5)" => "神经渲染（DLSS 5）",
+        "Off by default. Native Windows + upscaler. Get Runtimes in System. RTX 50 uses NVIDIA-signed NGX. RTX 20/30/40 uses hash-pinned openNR." => {
+            "默认关闭。需原生 Windows + 超分，运行库在「系统」页获取。RTX 50 用 NVIDIA 签名的 NGX，RTX 20/30/40 用哈希校验的 openNR。"
+        }
+        "Neural Rendering resolution" => "神经渲染分辨率",
+        "Sets the model resolution. Lower settings reduce GPU work and fine detail. The display resolution stays the same." => {
+            "设置模型的分辨率。调低可减少 GPU 负担，但细节会变少。显示分辨率不变。"
+        }
+        "Unavailable. See local log for details. Restart to retry." => {
+            "不可用。详情见本地日志，重启后重试。"
+        }
+        "Enable DLSS, FSR or XeSS upscaling to use Neural Rendering." => {
+            "需启用 DLSS、FSR 或 XeSS 超分才能使用神经渲染。"
+        }
+        "Waiting for depth and motion vectors from DLSS, FSR or XeSS." => {
+            "正在等待来自 DLSS、FSR 或 XeSS 的深度与运动矢量。"
+        }
+        "Install DLSS 5 NR via Get Runtimes" => "请通过「获取运行库」安装 DLSS 5 NR",
+        "Cannot load openNR. Check Get Runtimes" => "无法加载 openNR，请检查「获取运行库」",
+        "Invalid openNR DLL. Reinstall via Get Runtimes" => {
+            "openNR DLL 无效，请通过「获取运行库」重新安装"
+        }
+        "Update the NVIDIA driver to 610.88 or newer" => {
+            "请把 NVIDIA 驱动更新到 610.88 或更高版本"
+        }
+        "The NVIDIA NGX core is unavailable" => "NVIDIA NGX 核心不可用",
+        "Invalid NVIDIA signature on nvngx_dlssnr.dll" => "nvngx_dlssnr.dll 的 NVIDIA 签名无效",
+        "Cannot verify all local copies of nvngx_dlssnr.dll" => {
+            "无法校验本地全部 nvngx_dlssnr.dll 副本"
+        }
+        // ---- 0.7.5: Frame Warp became a live F10 option, with its reach, its
+        // status lines on the option and its rows on the performance panel ----
+        "NVIDIA Reflex 2 (NGX)" => "NVIDIA Reflex 2（NGX）",
+        "NVIDIA Reflex 2 (calibrating mouse...)" => "NVIDIA Reflex 2（正在校准鼠标…）",
+        "NVIDIA Reflex 2 ready (warps while the camera turns)" => {
+            "NVIDIA Reflex 2 就绪（转动镜头时施加形变）"
+        }
+        "nvngx_latewarp.dll not found (install via Launcher -> Get Runtimes or place in dlss/)" => {
+            "未找到 nvngx_latewarp.dll（请在启动器「获取运行库」安装，或放进 dlss/）"
+        }
+        "NVIDIA Reflex 2 unavailable: NGX feature 15 failed (see log)" => {
+            "NVIDIA Reflex 2 不可用：NGX 特性 15 失败（见日志）"
+        }
+        "Paused: frame generation is on and LARP_FRAME_WARP_WITH_FG=0" => {
+            "已暂停：帧生成已开启且 LARP_FRAME_WARP_WITH_FG=0"
+        }
+        "Paused: FSR/XeSS frame generation (use DLSS or turn it off)" => {
+            "已暂停：FSR/XeSS 帧生成（请改用 DLSS 或关闭帧生成）"
+        }
+        "Paused: DLSS-G refused the distortion field (until resize)" => {
+            "已暂停：DLSS-G 拒绝了形变场（改变窗口尺寸后恢复）"
+        }
+        "Paused: picture stretched to the window" => "已暂停：画面被拉伸到窗口",
+        "NGX failed" => "NGX 失败",
+        "off with FG (env)" => "帧生成开启（环境变量）",
+        "FG unsupported" => "帧生成不支持",
+        "field refused" => "形变被拒",
+        "off: stretched" => "关闭：画面拉伸",
+        "calibrating mouse" => "校准鼠标中",
+        "Rain Fix unavailable. Requires the weather hook for build 1.0.2.1." => {
+            "雨景修复不可用：需要 1.0.2.1 版本的天气挂钩。"
+        }
+        // ---- 0.7.6: the picture page split into "Picture" and "HDR & FX", the
+        // title's HDR fields, Perf Alerts and the performance advisor's rows ----
+        "HDR & FX" => "HDR 与特效",
+        "[HDR & FX]" => "[HDR 与特效]",
+        " HDR & FX " => " HDR 与特效 ",
+        "No effect while HDR10 is inactive." => "HDR10 未启用时不生效。",
+        "rcas" => "RCAS",
+        "cas" => "CAS",
+        "nvngx_latewarp.dll missing (Launcher -> Get Runtimes or copy to dlss/)" => {
+            "未找到 nvngx_latewarp.dll（启动器「获取运行库」安装，或复制到 dlss/）"
+        }
+        "HDR peak brightness" => "HDR 峰值亮度",
+        "HDR black level" => "HDR 黑色电平",
+        "HDR brightness" => "HDR 亮度",
+        "HDR HUD brightness" => "HDR 界面亮度",
+        "Brightest highlights in HDR, in nits. Set it to your display's peak brightness. The game's default is 1000." => {
+            "HDR 下最亮高光的亮度（尼特）。请设为显示器的峰值亮度。游戏默认为 1000。"
+        }
+        "How dark the shadows get in HDR. Lower gives deeper blacks. The game's default is 50." => {
+            "HDR 下暗部能压到多黑。数值越低黑色越深。游戏默认为 50。"
+        }
+        "Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The game's default is 50." => {
+            "HDR 下画面的整体亮度。高光不会超过峰值亮度。游戏默认为 50。"
+        }
+        "Brightness of the HUD, the game's menus and the F9 and F10 overlays in HDR, in nits. The default is 150." => {
+            "HDR 下 HUD、游戏菜单以及 F9、F10 覆盖层的亮度（尼特）。默认为 150。"
+        }
+        "Series S defaults to Quality (1280x720 at 1920x1080), Series X to Performance. Native DLAA on Series S is experimental up to 2560x1440." => {
+            "Series S 默认「质量」（1920x1080 下渲染 1280x720），Series X 默认「性能」。Series S 上的原生 DLAA 为实验性，最高 2560x1440。"
+        }
+        "Perf Alerts" => "性能提醒",
+        "Auto warns only when VRAM, memory or shader compiling hurts FPS (F11 hides it). Always shows what limits FPS at the top. Off: none." => {
+            "「自动」仅在显存、内存或着色器编译拖累帧率时提醒（按 F11 隐藏）。「始终」会在屏幕顶部显示限制帧率的因素。「关闭」不显示。"
+        }
+        "always" => "始终",
+        "Display, performance, upscaling, and world density." => "显示、性能、超分与世界密度。",
+        "HDR, camera, screen effects, and overlay options." => "HDR、镜头、屏幕特效与覆盖层选项。",
+        "Limiter:" => "限帧：",
+        "Limiter" => "限帧",
+        // The advisor's limiter values: the short ones on F9, the advice on F10.
+        "measuring..." => "测量中…",
+        "VRAM full" => "显存已满",
+        "close background apps" => "关闭后台程序",
+        "clears by itself" => "会自行恢复",
+        "no higher cap in F10" => "F10 里已是最高的上限",
+        "raise the cap in F10" => "在 F10 里调高上限",
+        "turn off Neural Rendering" => "关闭神经渲染",
+        "enable Frame Gen" => "开启帧生成",
+        "lower DLSS or resolution" => "降低 DLSS 或分辨率",
+        "Frame Gen; graphics won't help" => "开帧生成；调画质无用",
+        "off NR or lower Texture detail" => "关闭神经渲染或降低贴图细节",
+        "lower Texture detail or off RR" => "降低贴图细节或关闭光线重建",
+        "lower Texture detail or DLSS" => "降低贴图细节或 DLSS",
+        "turn off NR or Texture detail" => "关闭神经渲染或降低贴图细节",
+        "lower Texture detail or RR" => "降低贴图细节或关闭光线重建",
+        "turn off Neural Rendering or lower DLSS mode" => "关闭神经渲染或降低 DLSS 模式",
+        "enable Frame Gen or lower DLSS mode" => "开启帧生成或降低 DLSS 模式",
+        "lower DLSS mode or resolution" => "降低 DLSS 模式或分辨率",
+        "close background apps (graphics won't help)" => "关闭后台程序（调画质无用）",
+        "enable Frame Gen (lower graphics won't help)" => "开启帧生成（调低画质无用）",
+        "FPS drops, stutters & slow/blurry textures" => "帧率下降、卡顿，贴图变慢或发糊",
+        "risk of heavy stutters or crash" => "可能严重卡顿或崩溃",
+        "Fix: Close browser/background apps, or free disk space for Windows pagefile" => {
+            "处理：关闭浏览器/后台程序，或为 Windows 页面文件腾出磁盘空间"
+        }
+        "Fix: Press F10 -> turn off Neural Rendering, lower Texture detail, or lower DLSS" => {
+            "处理：按 F10 → 关闭神经渲染、降低贴图细节，或降低 DLSS"
+        }
+        "Fix: Press F10 -> lower Texture detail, turn off Ray Reconstruction, or DLSS" => {
+            "处理：按 F10 → 降低贴图细节、关闭光线重建，或 DLSS"
+        }
+        "Fix: Press F10 -> lower Texture detail, lower DLSS mode, or lower resolution" => {
+            "处理：按 F10 → 降低贴图细节、降低 DLSS 模式，或降低分辨率"
+        }
+        "Tip: Clears automatically; run Shader Preparation in the launcher to avoid this" => {
+            "提示：会自动消失；在启动器里运行「着色器准备」可避免出现"
+        }
         _ => return None,
     })
 }
-/// 绘制用的中文：先查词表，再处理设置系统拼出来的几种形状
-/// （默认(值)、游戏(值)、当前：值）。
+/// The Chinese as drawn: the table first, then the few shapes the settings
+/// system composes (default (value), title (value), now: value).
 pub(crate) fn render(text: &str) -> std::borrow::Cow<'_, str> {
+    if !enabled() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    render_chinese(text)
+}
+
+fn render_chinese(text: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
-    if let Some(hit) = tr(text) {
+    if let Some(hit) = lookup(text) {
         return Cow::Borrowed(hit);
     }
-    if let Some(rest) = text.strip_suffix(" queued")
-        && let Some((making, queued)) = rest.split_once(" now, ")
-    {
-        return Cow::Owned(format!("{making} 个，排队 {queued} 个"));
+    fn inner(s: &str) -> &str {
+        lookup(s).unwrap_or(s)
+    }
+    // The "< option >" of an edit: what is inside is translated the same way.
+    if let Some(rest) = text.strip_prefix("< ").and_then(|r| r.strip_suffix(" >")) {
+        return Cow::Owned(format!("< {} >", render(rest)));
+    }
+    // The full Frame Warp status also ends in " deg". Match it before a plain FOV value.
+    if let Some(rest) = text.strip_prefix("NVIDIA Reflex 2 (NGX) | ") {
+        let rest = rest.replace(" us GPU | input age ", " us GPU | 输入延迟 ");
+        if let Some(deg) = rest.strip_suffix(" deg") {
+            return Cow::Owned(format!("NVIDIA Reflex 2（NGX） | {deg} 度"));
+        }
+        return Cow::Owned(format!("NVIDIA Reflex 2（NGX） | {rest}"));
+    }
+    // Degrees, as the first-person FOV shows them.
+    if let Some(head) = text.strip_suffix(" deg") {
+        if !head.is_empty() {
+            return Cow::Owned(format!("{head} 度"));
+        }
+    }
+    // The performance panel's numbers that carry English words.
+    if let Some(head) = text.strip_suffix(" MB/frame") {
+        return Cow::Owned(format!("{head} MB/帧"));
     }
     if let Some(rest) = text.strip_prefix("used ") {
-        return Cow::Owned(format!("已用 {}", rest.replace("  target ", "  目标 ")));
+        if let Some((used, target)) = rest.split_once("  target ") {
+            if let Some(target) = target.strip_suffix(" GB") {
+                return Cow::Owned(format!("已用 {used} 上限 {target} GB"));
+            }
+        }
+        return Cow::Owned(format!("已用 {rest}"));
     }
-    if let Some(gpu) = text.strip_suffix(" MB/frame") {
-        return Cow::Owned(format!("{gpu} MB/帧"));
+    if let Some((now, tail)) = text.split_once(" now, ") {
+        if let Some(queued) = tail.strip_suffix(" queued") {
+            return Cow::Owned(format!("{now} 进行，{queued} 待"));
+        }
     }
-    if let Some((own, pc)) = text.split_once("%  PC ") {
-        return Cow::Owned(format!("{own}%  整机 {pc}"));
+    // Trailing notes the frame-generation status appends.
+    if let Some((head, tail)) = text.rsplit_once(" Its most is ") {
+        if let Some(n) = tail.strip_suffix("x.") {
+            return Cow::Owned(format!("{} 其上限为 {n}x。", render(head)));
+        }
     }
-    fn inner(s: &str) -> &str {
-        tr(s).unwrap_or(s)
+    if let Some((head, tail)) = text.rsplit_once(" requested, cap ") {
+        if let Some(cap) = tail.strip_suffix("x.") {
+            if let Some((main, asked)) = head.rsplit_once(' ') {
+                return Cow::Owned(format!("{} 请求 {asked}，上限 {cap}x。", render(main)));
+            }
+        }
     }
-    if let Some(reason) = text.strip_prefix("DLSS error ").and_then(|r| r.strip_suffix('.'))
-        && let Some((code, rest)) = reason.split_once(" - ")
-    {
-        let (advice, fallback) = match rest.split_once("; FSR: ") {
-            Some((advice, why)) => (advice, format!("，FSR：{}", inner(why))),
-            None => (rest, String::new()),
-        };
-        return Cow::Owned(format!("DLSS 错误 {code} - {}{fallback}。", inner(advice)));
+    // XeSS frame generation: the startup choice and the cap note.
+    fn capnote(note: &str) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
+        let note = note.trim();
+        if note.is_empty() {
+            return Cow::Borrowed("");
+        }
+        if let Some(inner) = note.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+            if let Some((req, rest)) = inner.split_once("x requested") {
+                let cap = rest
+                    .split_once("caps XeSS FG at ")
+                    .and_then(|(_, r)| r.split_once('x'))
+                    .or_else(|| rest.split_once("capped at ").and_then(|(_, r)| r.split_once('x')))
+                    .map(|(n, _)| n);
+                if let Some(cap) = cap {
+                    return Cow::Owned(format!(
+                        "（请求 {req}x；非 Intel 显卡上 XeSS 帧生成上限 {cap}x）"
+                    ));
+                }
+            }
+        }
+        Cow::Borrowed(note)
     }
-    if let Some(rest) = text.strip_prefix("AutoPadLayout -> ")
-        && let Some((value, path)) = rest.split_once(" (")
-    {
-        return Cow::Owned(format!("自动适配手柄布局：{} ({path}", inner(value)));
+    if let Some(rest) = text.strip_prefix("Intel XeSS frame generation is on (chosen at startup)") {
+        let note = rest.split(',').next().unwrap_or("");
+        return Cow::Owned(format!(
+            "Intel XeSS 帧生成已开启（启动时选择）{}，等待超分器出帧；这些条目统计的是未开启时的运行。",
+            capnote(note)
+        ));
+    }
+    if let Some(rest) = text.strip_prefix("Intel XeSS ") {
+        if let Some((head, tail)) = rest.split_once("x generates (chosen at startup)") {
+            let (version, shown) = head.rsplit_once(' ').unwrap_or(("", head));
+            let note = tail.split(';').next().unwrap_or("");
+            return Cow::Owned(format!(
+                "Intel XeSS {version} 每帧生成 {shown} 张（启动时选择）{}；这些条目统计的是未开启时的运行。",
+                capnote(note)
+            ));
+        }
+    }
+    // DLSS's own sentence, with the note that may follow it.
+    if let Some(rest) = text.strip_prefix("DLSS ") {
+        if let Some(n) = rest.strip_suffix("x configured, waiting for samples.") {
+            return Cow::Owned(format!("DLSS 已配置 {n}x，等待采样。"));
+        }
+        if let Some(body) = rest.strip_suffix('.') {
+            if let Some((n, tail)) = body.split_once("x configured, recent average ") {
+                if let Some(a) = tail.strip_suffix('x') {
+                    return Cow::Owned(format!("DLSS 已配置 {n}x，近期平均 {a}x。"));
+                }
+            }
+        }
+        if let Some(reason) = rest.strip_prefix("error ") {
+            return Cow::Owned(format!("DLSS 错误 {reason}"));
+        }
+    }
+    // FSR's, with the version it runs by.
+    if let Some(rest) = text.strip_prefix("FSR generates ") {
+        if let Some((count, tail)) = rest.split_once(" to each frame (") {
+            if let Some((times, more)) = tail.split_once("x), by ") {
+                let ver = more.trim_end_matches('.');
+                return Cow::Owned(format!("FSR 每帧生成 {count} 张（{times}x），由 {ver} 生成。"));
+            }
+        }
     }
     for (head, led) in [("default (", "默认（"), ("title (", "游戏（")] {
         if let Some(rest) = text.strip_prefix(head).and_then(|r| r.strip_suffix(')')) {
@@ -720,7 +1022,7 @@ pub(crate) fn render(text: &str) -> std::borrow::Cow<'_, str> {
             return Cow::Owned(format!("下次启动时生效（{}）。", inner(why)));
         }
     }
-    // ---- 状态行：DLSS/FSR/XeSS 与帧生成 ----
+    // ---- Status lines: DLSS, FSR, XeSS and frame generation ----
     if let Some(head) = text.strip_suffix(" answers.") {
         return Cow::Owned(format!("由 {head} 提供。"));
     }
@@ -737,6 +1039,15 @@ pub(crate) fn render(text: &str) -> std::borrow::Cow<'_, str> {
         .strip_suffix(": taken at the title's next present.")
     {
         return Cow::Owned(format!("{head}：在游戏下次呈现画面时生效。"));
+    }
+    if let Some(head) = text.strip_suffix(" on DLSS's picture (linear HDR)") {
+        return Cow::Owned(format!("{head}，作用于 DLSS 画面（线性 HDR）"));
+    }
+    if let Some(head) = text.strip_suffix(" on FSR's picture (linear HDR)") {
+        return Cow::Owned(format!("{head}，作用于 FSR 画面（线性 HDR）"));
+    }
+    if let Some(head) = text.strip_suffix(" on the title's picture (linear HDR)") {
+        return Cow::Owned(format!("{head}，作用于游戏原画面（线性 HDR）"));
     }
     if let Some(head) = text.strip_suffix(" on DLSS's picture.") {
         return Cow::Owned(format!("{head}，作用于 DLSS 画面。"));
@@ -763,5 +1074,176 @@ pub(crate) fn render(text: &str) -> std::borrow::Cow<'_, str> {
             }
         }
     }
+    // ---- 0.7.6: the performance advisor's limiter values and its alerts ----
+    if let Some(rest) = text.strip_prefix("VRAM FULL (") {
+        if let Some((figs, fix)) = rest.split_once(") - ") {
+            return Cow::Owned(format!("显存已满（{figs}）— {}", inner(fix)));
+        }
+    }
+    if let Some(fix) = text.strip_prefix("VRAM FULL - ") {
+        return Cow::Owned(format!("显存已满 — {}", inner(fix)));
+    }
+    if let Some(rest) = text.strip_prefix("VRAM NEARLY FULL (") {
+        if let Some((figs, effect)) = rest.split_once(") - ") {
+            return Cow::Owned(format!("显存快满了（{figs}）— {}", inner(effect)));
+        }
+    }
+    if let Some(effect) = text.strip_prefix("VRAM NEARLY FULL - ") {
+        return Cow::Owned(format!("显存快满了 — {}", inner(effect)));
+    }
+    if let Some(rest) = text.strip_prefix("GPU SHARED MEMORY NEARLY FULL (") {
+        if let Some((figs, effect)) = rest.split_once(") - ") {
+            return Cow::Owned(format!("共享显存快满了（{figs}）— {}", inner(effect)));
+        }
+    }
+    if let Some(rest) = text.strip_prefix("LOW MEMORY (") {
+        if let Some((figs, tail)) = rest.split_once(") - ") {
+            return Cow::Owned(format!("内存不足（{figs}）— {}", inner(tail)));
+        }
+    }
+    if let Some(rest) = text.strip_prefix("Compiling shaders (") {
+        if let Some(n) = rest.strip_suffix(" left)") {
+            return Cow::Owned(format!("正在编译着色器（剩 {n} 个）"));
+        }
+    }
+    if let Some(rest) = text.strip_prefix("COMPILING SHADERS (") {
+        if let Some((n, effect)) = rest.split_once(" left) - ") {
+            return Cow::Owned(format!("正在编译着色器（剩 {n} 个）— {}", inner(effect)));
+        }
+    }
+    if let Some(cap) = text
+        .strip_prefix("Capped at ")
+        .and_then(|r| r.strip_suffix(" FPS (F10 -> Frame-rate cap)"))
+    {
+        return Cow::Owned(format!("已限制在 {cap} FPS（F10 → 帧率上限）"));
+    }
+    if let Some(cap) = text
+        .strip_prefix("FPS cap (")
+        .and_then(|r| r.strip_suffix(" FPS) - raise cap in F10"))
+    {
+        return Cow::Owned(format!("帧率上限（{cap} FPS）— 在 F10 调高"));
+    }
+    if let Some(cap) = text.strip_prefix("FPS cap ") {
+        return Cow::Owned(format!("限帧 {cap}"));
+    }
+    if let Some(rest) = text.strip_prefix("GPU (") {
+        if let Some((busy, fix)) = rest.split_once("% busy) - ") {
+            return Cow::Owned(format!("显卡（占用 {busy}%）— {}", inner(fix)));
+        }
+    }
+    if let Some(busy) = text.strip_prefix("GPU ").and_then(|r| r.strip_suffix("% busy")) {
+        return Cow::Owned(format!("显卡 {busy}%"));
+    }
+    if let Some(rest) = text.strip_prefix("CPU (GPU ") {
+        if let Some((busy, fix)) = rest.split_once("% busy) - ") {
+            return Cow::Owned(format!("处理器（显卡 {busy}%）— {}", inner(fix)));
+        }
+        if let Some(busy) = rest.strip_suffix("%)") {
+            return Cow::Owned(format!("处理器（显卡 {busy}%）"));
+        }
+    }
+    if let Some(rest) = text.strip_prefix("VRAM ") {
+        if rest.ends_with(" GB") && rest.contains('/') {
+            return Cow::Owned(format!("显存 {rest}"));
+        }
+    }
+    if let Some(v) = text.strip_prefix("RAM ").and_then(|r| r.strip_suffix(" GB left")) {
+        return Cow::Owned(format!("内存剩 {v} GB"));
+    }
+    if let Some(v) = text.strip_prefix("shared ").and_then(|r| r.strip_suffix(" GB left")) {
+        return Cow::Owned(format!("共享显存剩 {v} GB"));
+    }
+    if let Some(v) = text.strip_prefix("shaders ").and_then(|r| r.strip_suffix(" left")) {
+        return Cow::Owned(format!("着色器剩 {v}"));
+    }
+    if let Some(key) =
+        text.strip_suffix(" to dismiss  |  F10 -> HDR & FX -> Perf Alerts to disable")
+    {
+        return Cow::Owned(format!("{key} 关闭  |  F10 → HDR 与特效 → 性能提醒 可禁用"));
+    }
+    if let Some(key) = text
+        .strip_prefix("Alerts dismissed with ")
+        .and_then(|r| r.strip_suffix(" for this session."))
+    {
+        return Cow::Owned(format!("已用 {key} 关闭本次会话的提醒。"));
+    }
+    if let Some(key) = text
+        .strip_prefix("Limiter bar hidden with ")
+        .and_then(|r| r.strip_suffix("; press it again to show."))
+    {
+        return Cow::Owned(format!("已用 {key} 隐藏限帧条；再按一次可显示。"));
+    }
+    // 0.7.6: the peak brightness the game's HDR10 output runs at.
+    if let Some(n) = text
+        .strip_prefix("HDR10 display peak used by the game is ")
+        .and_then(|r| r.strip_suffix(" nits."))
+    {
+        return Cow::Owned(format!("游戏使用的 HDR10 显示器峰值亮度为 {n} 尼特。"));
+    }
+    // The note the controls page leaves after a change: key -> value (file).
+    if let Some((key, rest)) = text.split_once(" -> ") {
+        if let Some((value, file)) = rest.rsplit_once(" (") {
+            if let Some(file) = file.strip_suffix(')') {
+                return Cow::Owned(format!("{key} → {}（{file}）", inner(value)));
+            }
+        }
+    }
+    if let Some(rest) = text.strip_prefix("Reset controls to defaults (").and_then(|r| r.strip_suffix(").")) {
+        return Cow::Owned(format!("已恢复控制默认值（{rest}）。"));
+    }
+    if let Some(why) = text
+        .strip_prefix("Could not save bindings.ini (")
+        .and_then(|r| r.strip_suffix(")."))
+    {
+        return Cow::Owned(format!("无法保存 bindings.ini（{why}）。"));
+    }
+    if let Some(why) = text
+        .strip_prefix("Could not reset bindings.ini (")
+        .and_then(|r| r.strip_suffix(")."))
+    {
+        return Cow::Owned(format!("无法重置 bindings.ini（{why}）。"));
+    }
+    // "This run: default (on)." above the option's line.
+    if let Some(rest) = text.strip_prefix("This run: ").and_then(|r| r.strip_suffix('.')) {
+        return Cow::Owned(format!("本次运行：{}。", render(rest)));
+    }
+    // ---- 0.7.3: neural rendering's status, a scale and a reason ----
+    if let Some(head) = text.strip_suffix(". Restart to retry.") {
+        return Cow::Owned(format!("{}。重启后重试。", render(head)));
+    }
+    if let Some(rest) = text.strip_prefix("Active at ") {
+        return Cow::Owned(format!("已启用：{}", render(rest)));
+    }
+    if let Some((head, tail)) = text.split_once(" Pending ") {
+        return Cow::Owned(format!("{} 待生效：{}", render(head), render(tail)));
+    }
+    if let Some(head) = text.strip_suffix("% resolution.") {
+        return Cow::Owned(format!("{head}% 分辨率。"));
+    }
+    if let Some(head) = text.strip_suffix("% resolution") {
+        return Cow::Owned(format!("{head}% 分辨率"));
+    }
     Cow::Borrowed(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_chinese;
+
+    #[test]
+    fn gpu_advice_keeps_one_percent_sign() {
+        assert_eq!(
+            render_chinese("GPU (96% busy) - lower DLSS mode or resolution"),
+            "显卡（占用 96%）— 降低 DLSS 模式或分辨率"
+        );
+    }
+
+    #[test]
+    fn reflex_status_translates_before_plain_degrees() {
+        assert_eq!(
+            render_chinese("NVIDIA Reflex 2 (NGX) | 42 us GPU | input age 3.5 ms | 1.25 deg"),
+            "NVIDIA Reflex 2（NGX） | 42 us GPU | 输入延迟 3.5 ms | 1.25 度"
+        );
+        assert_eq!(render_chinese("90 deg"), "90 度");
+    }
 }

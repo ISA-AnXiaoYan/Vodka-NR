@@ -39,6 +39,7 @@ node_modules/
 /mods/
 /temp/
 /launcher/.pnpm-store/
+/dlss-nr-compat/
 
 # Private developer captures include game-derived data.
 *.vkr

@@ -344,6 +344,9 @@ mod gdi {
         CJK.get_or_init(|| installed(&["Microsoft YaHei UI", "Microsoft YaHei", "SimHei", "MS Gothic"]))
     }
 
+    /// The glyph's mask, rasterized once per (character, size) and kept. The
+    /// cache is never evicted: it can only hold the characters the table
+    /// draws, which is a fixed set, so it stops growing on its own.
     pub(super) fn mask(c: char, width: u32, height: u32) -> Option<Vec<u8>> {
         type Key = (char, u32, u32);
         static CACHE: OnceLock<Mutex<HashMap<Key, Vec<u8>>>> = OnceLock::new();
@@ -437,3 +440,4 @@ mod gdi {
         Some(out)
     }
 }
+

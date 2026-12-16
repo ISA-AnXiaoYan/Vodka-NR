@@ -4,3 +4,9 @@
 *.woff2 binary
 *.views binary
 *.interface binary
+
+*.cbvs binary
+*.srvs binary
+*.tsrvs binary
+*.tuavs binary
+*.png binary
