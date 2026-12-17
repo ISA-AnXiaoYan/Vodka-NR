@@ -48,6 +48,8 @@ try {
         'crates/larp-gpu/d3d12ma/LICENSE.txt', 'crates/larp-gpu/d3d12ma/NOTICES.txt')) {
         Set-FixtureFile $file 'fixture'
     }
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\verify-shader-pack.ps1') -Destination (Join-Path $fixture 'scripts\verify-shader-pack.ps1')
+    Set-FixtureFile 'launcher/src-tauri/src/pcsetup.rs' 'const SHADER_PACK_SHA256: &str = "4897ae7557ba1aef9b5c407015b412b404b08608a547a65210cc229a4e68b8a9";'
     $package = 'name = "larp-launcher"' + "`n" + 'version = "1.2.3"'
     $lock = 'launcher/src-tauri/Cargo.lock'
     Set-FixtureFile 'launcher/src-tauri/Cargo.toml' "[package]`n$package"
@@ -251,6 +253,14 @@ try {
     Set-FixtureFile 'target/shader-replace/bbbbbbbbbbbbbbbb.compute.dxil' ('1' * 32)
     Set-FixtureFile "target/shader-replace/$shadow.dxil" ('0' * 32)
     Set-FixtureFile "target/$odName" ('2' * 32)
+    # -AllowDirty can permit local inputs, but not a changed release fingerprint.
+    try {
+        & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty
+        throw 'Unexpected success packaging a changed shader'
+    } catch {
+        if ($_.Exception.Message -notmatch 'Shader pack mismatch') { throw }
+    }
+    Set-FixtureFile 'target/shader-replace/bbbbbbbbbbbbbbbb.compute.dxil' ('0' * 32)
     & $packager -TargetDir $target -SkipBuild -SkipInstaller -AllowDirty
     Write-Host 'Release packaging checks passed.'
 } finally {

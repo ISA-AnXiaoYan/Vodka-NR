@@ -6,6 +6,52 @@
 //! can delay handoff only briefly. Drawn by `larp_gpu::overlay`.
 
 mod fov;
+mod zh_cn;
+
+#[cfg(not(test))]
+use larp_gpu::overlay::zh_cn as chinese;
+
+// The GPU crate is a normal dependency in this crate's tests. Select
+// the menu language without changing the process environment.
+#[cfg(test)]
+thread_local! {
+    static CHINESE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn chinese() -> bool {
+    CHINESE.get()
+}
+
+fn columns(text: &str) -> usize {
+    let zh = chinese();
+    text.chars().map(|c| overlay::char_columns(c, zh)).sum()
+}
+
+fn tr(s: &str) -> &str {
+    if chinese() { zh_cn::text(s) } else { s }
+}
+
+fn localized(key: &str, label: &'static str, about: &'static str) -> (&'static str, &'static str) {
+    if chinese() && let Some(pair) = zh_cn::entry(key) {
+        return pair;
+    }
+    (label, about)
+}
+
+fn value_text(s: &str) -> String {
+    if chinese() {
+        for prefix in ["title", "default"] {
+            if let Some(inner) = s.strip_prefix(prefix).and_then(|t| t.strip_prefix(" (")).and_then(|t| t.strip_suffix(')')) {
+                return format!("{} ({})", tr(prefix), tr(inner));
+            }
+        }
+        if let Some(deg) = s.strip_suffix(" deg") {
+            return format!("{deg} 度");
+        }
+    }
+    tr(s).to_owned()
+}
 
 use std::time::{Duration, Instant};
 
@@ -76,6 +122,7 @@ const STICK_SENS_STEPS: &[f32] = &[0.045, 0.075, 0.100, 0.135, 0.175, 0.220, 0.2
 
 #[derive(Clone, Copy, Debug)]
 enum ControlRow {
+    PadSetting(usize),
     AimSensitivity,
     StickSensitivity,
     InvertY,
@@ -90,8 +137,9 @@ enum ControlRow {
     ResetDefaults,
 }
 
-fn control_rows() -> Vec<ControlRow> {
-    let mut rows = vec![
+fn control_rows(s: &State) -> Vec<ControlRow> {
+    let mut rows: Vec<_> = on_page(s, CONTROLS_PAGE).into_iter().map(ControlRow::PadSetting).collect();
+    rows.extend([
         ControlRow::AimSensitivity,
         ControlRow::StickSensitivity,
         ControlRow::InvertY,
@@ -102,12 +150,18 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::WheelWeaponSwitch,
         ControlRow::AutoPadLayout,
         ControlRow::PromptStyle,
-    ];
+    ]);
     for i in 0..mnk::CONTROLS.len() {
         rows.push(ControlRow::Bind(i));
     }
     rows.push(ControlRow::ResetDefaults);
     rows
+}
+
+#[cfg(test)]
+pub(crate) fn first_binding_row() -> usize {
+    let s = state();
+    control_rows(s.as_ref().unwrap()).iter().position(|r| matches!(r, ControlRow::Bind(0))).unwrap()
 }
 
 fn nearest_idx(steps: &[f32], cur: f32) -> usize {
@@ -176,6 +230,7 @@ fn picture_page(key: &str) -> usize {
         | "aim_vignette" | "dark_edges" | "heat_haze" | "motion_blur" | "motion_blur_limit"
         | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
         | "panel_scale" | "perf_alerts" => HDR_FX_PAGE,
+        "left_stick_sensitivity" | "left_stick_curve" | "right_stick_sensitivity" | "right_stick_curve" => CONTROLS_PAGE,
         _ => PICTURE_PAGE,
     }
 }
@@ -307,6 +362,7 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         if let Some(vk) = key_vk {
             mnk::set_capturing_rebind(false);
             let meta = mnk::CONTROLS[rb.control_idx];
+            let label = localized(meta.key, meta.label, meta.about).0;
             // The next poll uses rising edges against this poll's held mask.
             // The captured key cannot navigate or repeat until pressed again.
             s.menu.rebind = None;
@@ -315,6 +371,8 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
                 s.menu.note = Some("Rebind cancelled.".to_owned());
             } else if vk == 0x2E /* Delete */ {
                 s.menu.note = Some(match mnk::set_binding(meta.key, None) {
+                    Ok(_) if chinese() => format!("已清除{label}并保存到 bindings.ini。"),
+                    Err(e) if chinese() => format!("已清除{label}，保存失败 ({e})。"),
                     Ok(path) => format!(
                         "Cleared {} (saved {}).",
                         meta.label,
@@ -325,6 +383,8 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             } else {
                 let name = mnk::vk_name(vk);
                 s.menu.note = Some(match mnk::set_binding(meta.key, Some(vk)) {
+                    Ok(_) if chinese() => format!("已绑定{label} -> {name} (bindings.ini)。"),
+                    Err(e) if chinese() => format!("绑定失败 {label} -> {name} ({e})。"),
                     Ok(path) => format!(
                         "Bound {} -> {name} ({}).",
                         meta.label,
@@ -419,7 +479,7 @@ fn control_choice_count(row: ControlRow) -> usize {
         ControlRow::SprintMode => mnk::SprintMode::ALL.len(),
         ControlRow::VehicleAutoCenter => 3,
         ControlRow::PromptStyle => mnk::PromptMode::ALL.len(),
-        ControlRow::Bind(_) | ControlRow::ResetDefaults => 0,
+        ControlRow::PadSetting(_) | ControlRow::Bind(_) | ControlRow::ResetDefaults => 0,
     }
 }
 
@@ -445,7 +505,7 @@ fn control_current_idx(row: ControlRow) -> usize {
             .iter()
             .position(|&m| m == mnk::prompt_mode())
             .unwrap_or(0),
-        ControlRow::Bind(_) | ControlRow::ResetDefaults => 0,
+        ControlRow::PadSetting(_) | ControlRow::Bind(_) | ControlRow::ResetDefaults => 0,
     }
 }
 
@@ -482,7 +542,7 @@ fn control_choice_text(row: ControlRow, idx: usize) -> String {
             .unwrap_or_default()
             .as_str()
             .to_owned(),
-        ControlRow::Bind(_) | ControlRow::ResetDefaults => String::new(),
+        ControlRow::PadSetting(_) | ControlRow::Bind(_) | ControlRow::ResetDefaults => String::new(),
     }
 }
 
@@ -556,21 +616,51 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
                 format!("Prompts -> {} (next start, {})", mode.as_str(), file_label(&p))
             })
         }
-        ControlRow::Bind(_) | ControlRow::ResetDefaults => return,
+        ControlRow::PadSetting(_) | ControlRow::Bind(_) | ControlRow::ResetDefaults => return,
     };
     s.menu.note = Some(match res {
+        Ok(_) if chinese() => {
+            let (label, value, when, _) = control_row_view(s, row);
+            format!("{label} -> {} ({}, bindings.ini)", value_text(&value), tr(when))
+        }
+        Err(e) if chinese() => format!("保存 bindings.ini 失败 ({e})。"),
         Ok(msg) => msg,
         Err(e) => format!("Could not save bindings.ini ({e})."),
     });
 }
 
+fn edit_setting(s: &mut State, o: usize, e: usize, act: u32) {
+    let def = s.opts[o].def;
+    if def.target == Target::FirstPersonFov {
+        fov::adjust(s, o, e, act);
+        return;
+    }
+    let n = def.choices.len() + 1;
+    if act & (UP | LEFT) != 0 {
+        s.menu.edit = Some(step_choice(def, e, n - 1, n));
+    } else if act & (DOWN | RIGHT) != 0 {
+        s.menu.edit = Some(step_choice(def, e, 1, n));
+    } else if act & CONFIRM != 0 {
+        s.menu.edit = None;
+        if !hidden(def, e) {
+            change(s, o, pick(e));
+        }
+    } else if act & BACK != 0 {
+        s.menu.edit = None;
+    }
+}
+
 fn act_on_controls(s: &mut State, act: u32) {
-    let list = control_rows();
+    let list = control_rows(s);
     let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
     let Some(&row) = list.get(at) else { return };
     s.menu.note = None;
 
     if let Some(e) = s.menu.edit {
+        if let ControlRow::PadSetting(o) = row {
+            edit_setting(s, o, e, act);
+            return;
+        }
         let n = control_choice_count(row).max(1);
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
@@ -594,6 +684,10 @@ fn act_on_controls(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (s.menu.page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
+        if let ControlRow::PadSetting(o) = row {
+            s.menu.edit = Some(index(s.opts[o].wanted));
+            return;
+        }
         if !mnk::enabled() {
             s.menu.note = Some("Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".to_owned());
             return;
@@ -605,6 +699,8 @@ fn act_on_controls(s: &mut State, act: u32) {
             }
             ControlRow::ResetDefaults => {
                 s.menu.note = Some(match mnk::reset_defaults() {
+                    Ok(_) if chinese() => "已恢复默认控制设置 (bindings.ini)。".to_owned(),
+                    Err(e) if chinese() => format!("无法重置 bindings.ini ({e})。"),
                     Ok(p) => format!(
                         "Reset controls to defaults ({}).",
                         p.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")
@@ -640,24 +736,7 @@ fn act_on(s: &mut State, act: u32) {
     let Some(&o) = list.get(at) else { return };
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
-        let def = s.opts[o].def;
-        if def.target == Target::FirstPersonFov {
-            fov::adjust(s, o, e, act);
-            return;
-        }
-        let n = def.choices.len() + 1;
-        if act & (UP | LEFT) != 0 {
-            s.menu.edit = Some(step_choice(def, e, n - 1, n));
-        } else if act & (DOWN | RIGHT) != 0 {
-            s.menu.edit = Some(step_choice(def, e, 1, n));
-        } else if act & CONFIRM != 0 {
-            s.menu.edit = None;
-            if !hidden(def, e) {
-                change(s, o, pick(e));
-            }
-        } else if act & BACK != 0 {
-            s.menu.edit = None;
-        }
+        edit_setting(s, o, e, act);
         return;
     }
     if act & UP != 0 {
@@ -671,9 +750,11 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & CONFIRM != 0 {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
-                s.menu.note = Some(format!(
-                    "Fixed by {var} in the environment: not changed here."
-                ))
+                s.menu.note = Some(if chinese() {
+                    format!("环境变量 {var} 已锁定此项，无法在此修改。")
+                } else {
+                    format!("Fixed by {var} in the environment: not changed here.")
+                })
             }
             None => {
                 let opt = &s.opts[o];
@@ -745,64 +826,75 @@ fn change(s: &mut State, o: usize, to: Pick) {
 }
 
 fn wrap(text: &str, width: usize) -> Vec<String> {
-    if !overlay::localized() {
-        // English: the wrap as it was, counted in bytes.
-        let mut lines = vec![String::new()];
-        for word in text.split_whitespace() {
-            let line = lines.last_mut().expect("one line at least");
-            if !line.is_empty() && line.len() + 1 + word.len() > width {
-                lines.push(word.to_owned());
-            } else {
-                if !line.is_empty() {
-                    line.push(' ');
-                }
-                line.push_str(word);
+    let text = tr(text);
+    let mut lines = vec![String::new()];
+    if chinese() && !text.is_ascii() {
+        let mut used = 0;
+        for ch in text.chars() {
+            let cells = overlay::char_columns(ch, true);
+            if used + cells > width {
+                lines.push(String::new());
+                used = 0;
             }
+            lines.last_mut().unwrap().push(ch);
+            used += cells;
         }
         return lines;
     }
-    let text = overlay::rendered(text);
-    let mut tokens: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
-        if overlay::text_cells(word) <= width {
-            tokens.push(word.to_owned());
-            continue;
-        }
-        // A word with no spaces in it (a whole Chinese sentence) is cut
-        // at the display width.
-        let mut piece = String::new();
-        let mut used = 0;
-        for ch in word.chars() {
-            let w = overlay::cell_of(ch);
-            if used + w > width && !piece.is_empty() {
-                tokens.push(std::mem::take(&mut piece));
-                used = 0;
-            }
-            piece.push(ch);
-            used += w;
-        }
-        if !piece.is_empty() {
-            tokens.push(piece);
-        }
-    }
-    let mut lines = vec![String::new()];
-    for word in tokens {
         let line = lines.last_mut().expect("one line at least");
-        let cells = overlay::text_cells(line);
-        if !line.is_empty() && cells + 1 + overlay::text_cells(&word) > width {
-            lines.push(word);
+        if !line.is_empty() && line.len() + 1 + word.len() > width {
+            lines.push(word.to_owned());
         } else {
             if !line.is_empty() {
                 line.push(' ');
             }
-            line.push_str(&word);
+            line.push_str(word);
         }
     }
     lines
 }
 
+// Status rows have a fixed height. Keep the action and the end of a
+// path/error in Chinese, and the original path suffix in English.
+fn status_text(text: &str) -> String {
+    let nr = if chinese() { zh_cn::nr_status(text) } else { None };
+    let text = nr.as_deref().unwrap_or_else(|| tr(text));
+    let width = usize::from(COLUMNS - 2);
+    if columns(text) <= width {
+        return text.to_owned();
+    }
+    let zh = chinese();
+    let mut remaining = width - 3;
+    let mut head = 0;
+    if zh {
+        for (i, c) in text.char_indices() {
+            let cells = overlay::char_columns(c, true);
+            if remaining - cells < width / 2 {
+                break;
+            }
+            remaining -= cells;
+            head = i + c.len_utf8();
+        }
+    }
+    let mut tail = text.len();
+    for (i, c) in text.char_indices().rev() {
+        let cells = overlay::char_columns(c, zh);
+        if cells > remaining {
+            break;
+        }
+        remaining -= cells;
+        tail = i;
+    }
+    format!("{}...{}", &text[..head], &text[tail..])
+}
+
 fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
-    Span { column, text: text.into(), tone }
+    let mut text = text.into();
+    if chinese() {
+        text = if column == VALUE_AT { value_text(&text) } else { tr(&text).to_owned() };
+    }
+    Span { column, text, tone }
 }
 
 fn row(band: Band, spans: Vec<Span>) -> Row {
@@ -824,15 +916,16 @@ fn when_text(when: When) -> (&'static str, Tone) {
 fn title_bar(page: usize) -> Row {
     let mut title = vec![span(1, "Settings", Tone::Heading)];
     // Reserve two bracket columns per tab and one space after each.
-    let mut column = COLUMNS - PAGE_NAMES.iter().map(|name| name.len() as u16 + 3).sum::<u16>();
+    let mut column = COLUMNS - PAGE_NAMES.iter().map(|name| columns(tr(name)) as u16 + 3).sum::<u16>();
     for (i, name) in PAGE_NAMES.iter().enumerate() {
+        let name = tr(name);
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
             format!("[{name}]")
         } else {
             format!(" {name} ")
         };
-        let width = overlay::text_cells(overlay::translated(&text).unwrap_or(&text)) as u16 + 1;
+        let width = columns(&text) as u16 + 1;
         title.push(span(column, text, tone));
         column += width;
     }
@@ -850,8 +943,12 @@ fn limiter_row() -> Row {
     row(Band::Plain, vec![span(1, "Limiter:", Tone::Dim), span(LIMITER_AT, text, tone)])
 }
 
-fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'static str) {
+fn english_control_row(s: &State, r: ControlRow) -> (&'static str, String, &'static str, &'static str) {
     match r {
+        ControlRow::PadSetting(o) => {
+            let opt = &s.opts[o];
+            (opt.def.label, opt.text(opt.wanted), when_text(opt.when(s.live)).0, opt.def.about)
+        }
         ControlRow::AimSensitivity => (
             "Aim sensitivity",
             format!("{:.4}", mnk::aim_sensitivity()),
@@ -859,7 +956,7 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             "1:1 native mouse sensitivity (rad/count). Hotkeys: [ / ] adjust live.",
         ),
         ControlRow::StickSensitivity => (
-            "Stick sensitivity",
+            "Mouse stick sensitivity",
             format!("{:.3}", mnk::stick_sensitivity()),
             "now",
             "Mouse-to-right-stick speed (used on weapon wheel and Alt RightStickMouse).",
@@ -922,7 +1019,7 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             (m.label, mnk::format_binding(m.key), "rebind", m.about)
         }
         ControlRow::ResetDefaults => (
-            "Reset controls to defaults",
+            "Reset Mouse & Keyboard",
             "press Enter".to_owned(),
             "now",
             "Restore all default Mouse & Keyboard settings and bindings in bindings.ini.",
@@ -930,8 +1027,29 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
     }
 }
 
+fn control_row_view(s: &State, r: ControlRow) -> (&'static str, String, &'static str, &'static str) {
+    let (label, value, when, about) = english_control_row(s, r);
+    let key = match r {
+        ControlRow::PadSetting(o) => s.opts[o].def.key,
+        ControlRow::Bind(i) => mnk::CONTROLS[i].key,
+        ControlRow::AimSensitivity => "AimSensitivity",
+        ControlRow::StickSensitivity => "StickSensitivity",
+        ControlRow::InvertY => "InvertY",
+        ControlRow::SprintMode => "SprintMode",
+        ControlRow::KeyboardDriving => "KeyboardDriving",
+        ControlRow::VehicleAutoCenter => "VehicleAutoCenter",
+        ControlRow::NativeActions => "NativeActions",
+        ControlRow::WheelWeaponSwitch => "WheelWeaponSwitch",
+        ControlRow::AutoPadLayout => "AutoPadLayout",
+        ControlRow::PromptStyle => "PromptStyle",
+        ControlRow::ResetDefaults => "ResetDefaults",
+    };
+    let (label, about) = localized(key, label, about);
+    (label, value, when, about)
+}
+
 fn show_controls(s: &State) {
-    let list = control_rows();
+    let list = control_rows(s);
     let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
     let top = s.menu.top[CONTROLS_PAGE];
     let mut rows = Vec::new();
@@ -940,7 +1058,7 @@ fn show_controls(s: &State) {
     rows.push(row(
         Band::Plain,
         vec![
-            span(1, "Live Mouse & Keyboard (set in-game Controls preset to Classic).", Tone::Dim),
+            span(1, "Controller and Mouse & Keyboard (use Classic for mouse input).", Tone::Dim),
             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
         ],
     ));
@@ -952,7 +1070,7 @@ fn show_controls(s: &State) {
             continue;
         };
         let selected = top + slot == at;
-        let (label, value, when, _) = control_row_view(item);
+        let (label, value, when, _) = control_row_view(s, item);
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let when_tone = match when {
             "next start" => Tone::Later,
@@ -964,7 +1082,11 @@ fn show_controls(s: &State) {
             spans.push(span(VALUE_AT, "[ Press key... ]", Tone::Later));
             spans.push(span(WHEN_AT, "listening", Tone::Later));
         } else if let Some(e) = s.menu.edit.filter(|_| selected) {
-            spans.push(span(VALUE_AT, format!("< {} >", control_choice_text(item, e)), Tone::Value));
+            let value = match item {
+                ControlRow::PadSetting(o) => s.opts[o].text(pick(e)),
+                _ => control_choice_text(item, e),
+            };
+            spans.push(span(VALUE_AT, format!("< {} >", value_text(&value)), Tone::Value));
             spans.push(span(WHEN_AT, when, when_tone));
         } else {
             spans.push(span(VALUE_AT, value, Tone::Value));
@@ -974,17 +1096,28 @@ fn show_controls(s: &State) {
     }
 
     rows.push(rule());
-    let about_text = list.get(at).map_or("", |&item| control_row_view(item).3);
+    let about_text = list.get(at).map_or("", |&item| control_row_view(s, item).3);
     let mut about = wrap(about_text, (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
 
-    let effect_text = if s.menu.rebind.is_some() {
+    let pad = match list.get(at) {
+        Some(&ControlRow::PadSetting(o)) => Some(&s.opts[o]),
+        _ => None,
+    };
+    let effect_text = if pad.is_some() {
+        "Saved to settings.ini. Applies during gameplay. Menus always use the original stick response.".to_owned()
+    } else if s.menu.rebind.is_some() {
         "Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.".to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
-        format!("Default: {}. Applies immediately and saves to bindings.ini.", mnk::CONTROLS[i].default_text)
+        let default = mnk::CONTROLS[i].default_text;
+        if chinese() {
+            format!("默认按键为 {}。立即生效并保存到 bindings.ini。", tr(default))
+        } else {
+            format!("Default: {default}. Applies immediately and saves to bindings.ini.")
+        }
     } else {
         "Applies immediately and saves to bindings.ini. Hotkeys: F5 on-foot, F6 cursor, F8 auto-center, [/] sens.".to_owned()
     };
@@ -997,24 +1130,17 @@ fn show_controls(s: &State) {
         ));
     }
 
-    let status = s.menu.note.clone().unwrap_or_else(|| match mnk::bindings_path() {
-        Some(p) => format!("File: {}", p.display()),
-        None => "Inactive: Mouse & Keyboard disabled (LARP_MNK=0, Enabled=0, or invalid bindings.ini).".to_owned(),
+    let status = s.menu.note.clone().unwrap_or_else(|| {
+        if let Some(o) = pad {
+            return super::ours_status(o.def);
+        }
+        match mnk::bindings_path() {
+            Some(p) if chinese() => format!("文件: {}", p.display()),
+            Some(p) => format!("File: {}", p.display()),
+            None => "Inactive: Mouse & Keyboard disabled (LARP_MNK=0, Enabled=0, or invalid bindings.ini).".to_owned(),
+        }
     });
-    let max_status = (COLUMNS - 2) as usize;
-    let status = if status.chars().count() > max_status {
-        let tail: String = status
-            .chars()
-            .rev()
-            .take(max_status - 3)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        format!("...{tail}")
-    } else {
-        status
-    };
+    let status = status_text(&status);
     rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
     rows.push(rule());
     let hints = if s.menu.rebind.is_some() {
@@ -1073,7 +1199,7 @@ fn show(s: &mut State) {
             continue;
         }
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
+        let mut spans = vec![span(LABEL_AT, localized(opt.def.key, opt.def.label, opt.def.about).0, label_tone)];
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
             (Some((text, _)), _) => {
                 spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
@@ -1082,7 +1208,7 @@ fn show(s: &mut State) {
             (None, Some(e)) => {
                 spans.push(span(
                     VALUE_AT,
-                    format!("< {} >", opt.text(pick(e))),
+                    format!("< {} >", value_text(&opt.text(pick(e)))),
                     Tone::Value,
                 ));
                 let (w, t) = when_text(opt.when(s.live));
@@ -1105,7 +1231,7 @@ fn show(s: &mut State) {
     }
     rows.push(rule());
     let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize));
+    let mut about = selected.map_or_else(Vec::new, |o| wrap(localized(o.def.key, o.def.label, o.def.about).1, (COLUMNS - 2) as usize));
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
@@ -1113,7 +1239,11 @@ fn show(s: &mut State) {
     let (effect, effect_tone, state_line) = match selected {
         Some(o) => match (&o.env, o.def.env) {
             (Some((text, _)), Some(var)) => (
-                format!("Fixed by {var}={text} in the environment; the file's value is not used."),
+                if chinese() {
+                    format!("环境变量 {var}={text} 已锁定此项，配置文件中的值无效。")
+                } else {
+                    format!("Fixed by {var}={text} in the environment; the file's value is not used.")
+                },
                 Tone::Fixed,
                 if o.def.target == Target::UpscalerScale {
                     super::ours_status(o.def)
@@ -1129,11 +1259,20 @@ fn show(s: &mut State) {
                     Tone::Later
                 };
                 let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
-                    format!("This run: {}.", o.text(o.running))
+                    if chinese() { format!("当前生效: {}", value_text(&o.text(o.running))) } else { format!("This run: {}.", o.text(o.running)) }
                 } else {
                     super::ours_status(o.def)
                 };
-                (file::when(when), tone, running)
+                let effect = if chinese() {
+                    match when {
+                        When::Now => "立即生效。",
+                        When::Reset => "立即生效，游戏将重建渲染资源。",
+                        When::Start(why) => tr(why),
+                    }.to_owned()
+                } else {
+                    file::when(when)
+                };
+                (effect, tone, running)
             }
         },
         None => (String::new(), Tone::Dim, String::new()),
@@ -1144,6 +1283,7 @@ fn show(s: &mut State) {
         rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
     }
     let line = s.menu.note.clone().unwrap_or(state_line);
+    let line = if chinese() { status_text(&line) } else { line };
     rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
     if s.menu.note.is_none() && s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
         let last = rows.len() - 1;
@@ -1194,7 +1334,7 @@ mod tests {
     }
 
     #[test]
-    fn picture_and_hdr_fx_partition_the_visible_picture_settings() {
+    fn picture_hdr_fx_and_controls_partition_the_visible_picture_settings() {
         let s = menu_with_options();
         let keys = |page| {
             on_page(&s, page).into_iter().map(|i| s.opts[i].def.key).collect::<Vec<_>>()
@@ -1207,14 +1347,17 @@ mod tests {
         };
         let picture = keys(PICTURE_PAGE);
         let fx = keys(HDR_FX_PAGE);
-        let mut actual = [picture.as_slice(), fx.as_slice()].concat();
+        let controls = keys(CONTROLS_PAGE);
+        let mut actual = [picture.as_slice(), fx.as_slice(), controls.as_slice()].concat();
         let mut expected = visible(Page::Picture);
         actual.sort_unstable();
         expected.sort_unstable();
         assert_eq!(actual, expected);
         assert!(actual.windows(2).all(|pair| pair[0] != pair[1]));
         assert_eq!(keys(UNTESTED_PAGE), visible(Page::Untested));
-        assert!(keys(CONTROLS_PAGE).is_empty());
+        assert_eq!(controls, [
+            "left_stick_sensitivity", "left_stick_curve", "right_stick_sensitivity", "right_stick_curve",
+        ]);
 
         assert!(picture.starts_with(&["display_mode", "frame_rate", "upscaler", "upscaler_mode"]));
         assert!(!picture.iter().any(|key| key.starts_with("hdr")));
@@ -1236,16 +1379,59 @@ mod tests {
     }
 
     #[test]
+    fn chinese_entries_fit_the_menu() {
+        CHINESE.set(true);
+        for key in larp_game::settings::SETTINGS.iter().map(|s| s.key).chain(mnk::CONTROLS.iter().map(|m| m.key)) {
+            let (label, about) = zh_cn::entry(key).unwrap_or_else(|| panic!("missing {key}"));
+            assert!(columns(label) < usize::from(VALUE_AT - LABEL_AT), "{key}");
+            assert!(wrap(about, usize::from(COLUMNS - 2)).len() <= ABOUT_ROWS, "{key}");
+        }
+        CHINESE.set(false);
+    }
+
+    #[test]
+    fn chinese_nr_status_preserves_scale_and_errors() {
+        CHINESE.set(true);
+        assert_eq!(status_text("Active at 75% resolution."), "神经渲染已启用，模型分辨率为 75%。");
+        assert_eq!(
+            status_text("Active at 75% resolution. Pending 100% resolution."),
+            "神经渲染当前为 75%，待切换至 100%。"
+        );
+        assert!(status_text("Previous NR session was interrupted. Restart to retry.").contains("上次神经渲染"));
+        assert!(status_text("Paused for GPU memory. Waiting for 300 stable frames.").contains("连续 300 帧"));
+        assert!(status_text("NR 0xbad00001. Check driver and Get Runtimes. Restart to retry.").contains("0xbad00001"));
+        CHINESE.set(false);
+        assert_eq!(status_text("Active at 75% resolution."), "Active at 75% resolution.");
+    }
+
+    #[test]
+    fn translated_spans_and_long_status_use_display_cells() {
+        CHINESE.set(true);
+        assert_eq!(span(1, "Settings", Tone::Heading).text, "设置");
+        assert_eq!(span(VALUE_AT, "default (on)", Tone::Value).text, "默认 (开)");
+        assert_eq!(value_text("90 deg"), "90 度");
+        assert_eq!(wrap("AB中文C", 4), ["AB中", "文C"]);
+        let long = format!("保存失败: {}文件.ini", "路径/".repeat(32));
+        let status = status_text(&long);
+        assert!(status.starts_with("保存失败") && status.ends_with("文件.ini"));
+        assert!(status.contains("...") && columns(&status) <= usize::from(COLUMNS - 2));
+        CHINESE.set(false);
+        let path = "é".repeat(75);
+        assert_eq!(status_text(&path), format!("...{}", "é".repeat(71)));
+        assert_eq!(span(1, "Settings", Tone::Heading).text, "Settings");
+    }
+
+    #[test]
     fn title_tabs_fit_with_room_between_spans_on_every_page() {
-        let names = ["Picture", "HDR & FX", "Untested", "Controls"];
+        let names = PAGE_NAMES.map(tr);
         for page in 0..names.len() {
             let title = title_bar(page);
             assert_eq!(title.spans.len(), names.len() + 1);
-            assert_eq!(title.spans[0].text, "Settings");
+            assert_eq!(title.spans[0].text, tr("Settings"));
             let mut end = 0;
             for span in &title.spans {
                 assert!(span.column > end, "{span:?}");
-                end = span.column + span.text.chars().count() as u16;
+                end = span.column + columns(&span.text) as u16;
                 assert!(end < COLUMNS, "{span:?}");
             }
             for (i, name) in names.iter().enumerate() {
@@ -1324,8 +1510,81 @@ mod tests {
     }
 
     #[test]
+    fn controller_rows_save_cancel_and_reset_without_mouse_or_keyboard() {
+        // Keep live stick settings, bindings and the overlay private to this test.
+        const CHILD: &str = "LARP_TEST_PAD_MENU";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .env("LARP_MNK", "0")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        assert!(!mnk::enabled());
+        let mut s = menu_with_options();
+        s.menu.page = CONTROLS_PAGE;
+        let path = std::env::temp_dir().join(format!("larp-pad-menu-{}.ini", std::process::id()));
+        let text = "[picture]\n; keep\nperf_alerts = auto\n";
+        std::fs::write(&path, text).unwrap();
+        s.file = file::File::parse(text);
+        let rows = control_rows(&s);
+        let options = on_page(&s, CONTROLS_PAGE);
+        assert_eq!(options.len(), 4);
+        for (at, o) in options.into_iter().enumerate() {
+            assert!(matches!(rows[at], ControlRow::PadSetting(i) if i == o));
+            assert_eq!(s.menu.cursor[CONTROLS_PAGE], at);
+            assert!(super::super::ours_status(s.opts[o].def).contains("inactive"));
+            let (_, value, when, _) = control_row_view(&s, rows[at]);
+            assert_eq!(value, s.opts[o].text(None));
+            assert_eq!(when, "now");
+            act_on(&mut s, CONFIRM);
+            assert_eq!(s.menu.edit, Some(0));
+            act_on(&mut s, LEFT);
+            let last = s.opts[o].def.choices.len();
+            assert_eq!(s.menu.edit, Some(last));
+            show(&mut s);
+            act_on(&mut s, BACK);
+            assert!(s.menu.open && s.menu.edit.is_none());
+            let before = s.file.text();
+            // A file cannot be its own parent directory. Saving must fail.
+            s.path = path.join("settings.ini");
+            for action in [CONFIRM, LEFT, CONFIRM] {
+                act_on(&mut s, action);
+            }
+            assert!(s.menu.note.as_deref().unwrap().contains("Could not save"));
+            assert_eq!((s.opts[o].wanted, s.opts[o].running), (None, None));
+            assert_eq!(s.file.text(), before);
+            s.path = path.clone();
+            for (direction, expected) in [(LEFT, Some(last - 1)), (RIGHT, None)] {
+                for action in [CONFIRM, direction, CONFIRM] {
+                    act_on(&mut s, action);
+                }
+                assert_eq!((s.opts[o].wanted, s.opts[o].running), (expected, expected));
+                assert!(s.opts[o].queued.is_none());
+                let saved = std::fs::read_to_string(&path).unwrap();
+                assert!(saved.contains("; keep") && saved.contains("perf_alerts = auto"));
+                assert_eq!(crate::settings::options(&path, &file::File::parse(&saved))[o].wanted, expected);
+            }
+            act_on(&mut s, DOWN);
+        }
+        act_on(&mut s, CONFIRM);
+        assert!(s.menu.note.as_deref().unwrap().contains("Mouse & Keyboard inactive"));
+        let first = rows.iter().position(|row| matches!(row, ControlRow::Bind(0))).unwrap();
+        while s.menu.cursor[CONTROLS_PAGE] < first {
+            act_on(&mut s, DOWN);
+        }
+        assert_eq!(s.menu.top[CONTROLS_PAGE] + VISIBLE, first + 1);
+        show(&mut s);
+        assert!(matches!(rows.last(), Some(ControlRow::ResetDefaults)));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn automatic_pad_layout_is_one_switch_outside_the_action_list() {
-        let rows = control_rows();
+        let rows = control_rows(&menu_with_options());
         assert_eq!(rows.iter().filter(|r| matches!(r, ControlRow::AutoPadLayout)).count(), 1);
         assert_eq!(control_choice_count(ControlRow::AutoPadLayout), 2);
         assert_eq!(control_choice_text(ControlRow::AutoPadLayout, 0), "off");
@@ -1557,7 +1816,7 @@ mod tests {
         for (capturing, click) in [(false, false), (true, false), (true, true)] {
             let mut s = open_menu();
             s.menu.page = CONTROLS_PAGE;
-            s.menu.cursor[CONTROLS_PAGE] = control_rows()
+            s.menu.cursor[CONTROLS_PAGE] = control_rows(&s)
                 .iter()
                 .position(|r| matches!(r, ControlRow::Bind(0)))
                 .unwrap();
@@ -1712,8 +1971,8 @@ mod tests {
     fn the_limiter_row_fits_and_follows_the_advisor() {
         let r = limiter_row();
         assert_eq!(r.band, Band::Plain);
-        assert_eq!(r.spans[0].text, "Limiter:");
-        assert!(1 + r.spans[0].text.len() < usize::from(LIMITER_AT));
+        assert_eq!(r.spans[0].text, tr("Limiter:"));
+        assert!(1 + columns(&r.spans[0].text) < usize::from(LIMITER_AT));
         assert_eq!(r.spans[1].column, LIMITER_AT);
         // Every summary the advisor makes fits the menu's width.
         assert!(usize::from(LIMITER_AT) + advisor::SUMMARY_MOST <= usize::from(COLUMNS));

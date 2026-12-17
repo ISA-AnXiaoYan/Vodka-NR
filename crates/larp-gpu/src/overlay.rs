@@ -19,39 +19,82 @@
 pub mod advisor;
 mod font;
 pub mod perf;
-mod zh;
-
-/// How many cells of a panel's grid `text` takes (a Chinese character takes
-/// two, a Latin one one).
-pub fn text_cells(text: &str) -> usize {
-    text.chars().map(|c| font::cells(c) as usize).sum()
-}
-
-/// How many cells of the grid one character takes.
-pub fn cell_of(c: char) -> usize {
-    font::cells(c) as usize
-}
-
-/// Whether the overlay is drawing Chinese, i.e. the launcher runs in
-/// Simplified Chinese.
-pub fn localized() -> bool {
-    zh::enabled()
-}
-
-/// The Chinese of an English string the overlay draws, where there is one.
-pub fn translated(text: &str) -> Option<&'static str> {
-    zh::tr(text)
-}
-
-/// The Chinese of `text` as drawn: the table first, then the shapes the
-/// settings system builds (default (value), title (value), now: value,
-/// takes effect at the next start (reason)).
-pub fn rendered(text: &str) -> std::borrow::Cow<'_, str> {
-    zh::render(text)
-}
 
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+fn enable_chinese(requested: bool, available: impl FnOnce() -> bool) -> bool {
+    requested && available()
+}
+
+/// The runtime has one language for the lifetime of a session. Keep English
+/// if Windows cannot supply Chinese glyphs (e.g. a minimal Wine prefix).
+#[cfg(not(test))]
+pub fn zh_cn() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        enable_chinese(
+            std::env::var("LARP_OVERLAY_LANG").as_deref() == Ok("zh-CN"),
+            || font::chinese('中').is_some(),
+        )
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static CHINESE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub fn zh_cn() -> bool {
+    CHINESE.get()
+}
+
+#[cfg(test)]
+fn with_zh_cn(test: impl FnOnce()) {
+    let previous = CHINESE.replace(true);
+    test();
+    CHINESE.set(previous);
+}
+
+/// Chinese characters and full-width punctuation occupy two grid cells.
+pub fn char_columns(c: char, chinese: bool) -> usize {
+    if chinese && !c.is_ascii() { 2 } else { 1 }
+}
+
+/// Width of a span on the overlay grid.
+pub fn columns(text: &str) -> usize {
+    let chinese = zh_cn();
+    text.chars().map(|c| char_columns(c, chinese)).sum()
+}
+
+#[cfg(test)]
+#[test]
+fn language_fallback_and_wide_glyph_placement() {
+    assert!(!enable_chinese(false, || panic!("unnecessary font probe")));
+    assert!(!enable_chinese(true, || false));
+    assert!(enable_chinese(true, || true));
+    let span = |column, text: &str| Span { column, text: text.into(), tone: Tone::Text };
+    let panel = |spans| Panel { columns: 4, rows: vec![Row { band: Band::Plain, spans }] };
+    let english = panel(vec![span(0, "éA")]);
+    assert_eq!(columns("éA"), 2);
+    let original = raster_with(&english, Look::menu(1), |_| panic!("English used GDI"));
+    assert_eq!(original.pixels, raster(&panel(vec![span(0, "é"), span(1, "A")]), Look::menu(1)).pixels);
+    with_zh_cn(|| {
+        assert_eq!(columns("中A"), 3);
+        let draw = |spans| raster_with(&panel(spans), Look::menu(1), |c| {
+            assert_eq!(c, '中');
+            Some([[32; 18]; 18])
+        });
+        let mixed = draw(vec![span(0, "中A")]);
+        assert_eq!(mixed.pixels, draw(vec![span(0, "中"), span(2, "A")]).pixels);
+        let blank = draw(vec![]);
+        assert_eq!(draw(vec![span(3, "中")]).pixels, blank.pixels);
+        let at = (mixed.height / 2 * mixed.width + MARGIN + 18) as usize;
+        assert_ne!(mixed.pixels[at], blank.pixels[at]);
+        assert_ne!(mixed.pixels[at], tone(Tone::Text));
+    });
+}
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,8 +256,58 @@ pub fn panel_scale() -> u32 {
 
 /// Shows `panel` in the middle of the top from the next present on, in
 /// place of the one shown there.
-pub(crate) fn show_at_top(panel: Panel) {
+pub(crate) fn show_at_top(mut panel: Panel) {
+    if zh_cn() {
+        for span in panel.rows.iter_mut().flat_map(|row| &mut row.spans) {
+            if let Some(text) = pipeline_line_zh_cn(&span.text) {
+                span.text = text;
+            }
+        }
+    }
     put(Place::Top, panel);
+}
+
+// Keep the pipeline counters and the English diagnostic strings intact.
+fn pipeline_line_zh_cn(line: &str) -> Option<String> {
+    let text = match line {
+        "Checking shader cache..." => "正在检查着色器缓存…",
+        "Finishing startup..." => "正在完成启动…",
+        "Loading shaders from cache..." => "正在从缓存加载着色器…",
+        "Compiling missing shaders..." => "正在编译缺失的着色器…",
+        "Compiling shaders..." => "正在编译着色器…",
+        "Building pipelines..." => "正在构建渲染管线…",
+        "Preparing pipelines..." => "正在准备渲染管线…",
+        "Pipelines" => "管线",
+        _ => {
+            let (resource, detail) = line.strip_prefix("Low ")?.split_once(" - up to ")?;
+            let resource = match resource {
+                "Windows commit" => "系统可提交内存",
+                "available RAM" => "可用物理内存",
+                _ => return None,
+            };
+            let slots = detail.split_once(' ')?.0.parse::<u32>().ok()?;
+            return Some(format!("{resource}不足，最多启用 {slots} 个线程"));
+        }
+    };
+    Some(text.into())
+}
+
+#[cfg(test)]
+#[test]
+fn chinese_pipeline_lines_keep_counts_and_fit() {
+    with_zh_cn(|| {
+        for line in [
+            "Checking shader cache...", "Loading shaders from cache...", "Finishing startup...",
+            "Compiling missing shaders...", "Compiling shaders...", "Building pipelines...",
+            "Preparing pipelines...", "Pipelines", "Low Windows commit - up to 24 workers",
+            "Low available RAM - up to 1 worker",
+        ] {
+            let translated = pipeline_line_zh_cn(line).unwrap();
+            assert!(!translated.is_ascii() && columns(&translated) <= 40, "{translated}");
+        }
+        assert_eq!(pipeline_line_zh_cn("123 / 456"), None);
+        assert!(pipeline_line_zh_cn("Low Windows commit - up to 24 workers").unwrap().contains("24"));
+    });
 }
 
 /// Shows no panel at the top from the next present on.
@@ -601,8 +694,16 @@ pub(crate) struct Picture {
 /// times the look's scale, rounded to a pixel. A glyph's pixels are laid
 /// over the picture by how much of each of the picture's they cover, so
 /// text keeps its shape at a scale that is not whole; at a whole scale
-/// every pixel is covered wholly or not at all.
+/// Chinese glyphs retain their grayscale edge coverage.
 fn raster(panel: &Panel, look: Look) -> Picture {
+    raster_with(panel, look, font::chinese)
+}
+
+fn raster_with(
+    panel: &Panel,
+    look: Look,
+    mut lookup: impl FnMut(char) -> Option<[[u8; 18]; 18]>,
+) -> Picture {
     let p = palette();
     let (w, h) = size(panel, &look);
     let px = |v: u32| look.px(v);
@@ -627,7 +728,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
     // glyphs' size (1, or 2 for a head row's first span), text, colour.
-    let mut texts: Vec<(u32, u32, u32, std::borrow::Cow<'_, str>, [u8; 3])> = Vec::new();
+    let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
     for row in &panel.rows {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
@@ -703,8 +804,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 (true, _) => (1, first + 14),
                 (false, _) => (1, first),
             };
-            let text = zh::render(span.text.as_str());
-            texts.push((u32::from(span.column), at, big, text, tone(span.tone)));
+            texts.push((u32::from(span.column), at, big, span.text.as_str(), tone(span.tone)));
         }
         y += rh;
     }
@@ -712,54 +812,29 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let stripe = px(2).max(1);
         fill(one, one, width.saturating_sub(one), (one + stripe).min(height), p.accent);
     }
+    let chinese = zh_cn();
     for (column, top, big, text, colour) in texts {
-        let mut column = column;
+        let mut next = column;
         for c in text.chars() {
-            // A Chinese character takes two cells and is drawn by GDI at the
-            // size it lands on the picture; a Latin one takes one and is our
-            // own hand-drawn glyph.
-            let cells = font::cells(c) * big;
-            if column + cells > u32::from(panel.columns) {
+            let column = next;
+            let cells = char_columns(c, chinese);
+            next += cells as u32 * big;
+            if next > u32::from(panel.columns) {
                 break;
             }
             if c == ' ' {
-                column += cells;
                 continue;
             }
-            if font::cells(c) == 2 {
-                let glyph_w = (cells * CELL_W).saturating_sub(2 * big);
-                let glyph_h = GLYPH_H * big;
-                let mw = ((glyph_w as f32 * look.scale).round() as u32).max(1);
-                let mh = ((glyph_h as f32 * look.scale).round() as u32).max(1);
-                if let Some(mask) = font::mask(c, mw, mh) {
-                    let left = px(look.margin + column * CELL_W + big);
-                    let up = px(top);
-                    for gy in 0..mh {
-                        let y = up + gy;
-                        if y >= height {
-                            break;
-                        }
-                        for gx in 0..mw {
-                            let x = left + gx;
-                            if x >= width {
-                                break;
-                            }
-                            let cover = f32::from(mask[(gy * mw + gx) as usize]) / 255.0;
-                            if cover > 0.0 {
-                                let at = (y * width + x) as usize;
-                                let under = pixels[at];
-                                pixels[at] = std::array::from_fn(|n| {
-                                    (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
-                                });
-                            }
-                        }
-                    }
-                }
-                column += cells;
-                continue;
-            }
-            let glyph = font::glyph(c);
-            let left = look.margin + column * CELL_W + big;
+            let wide = if cells == 2 { lookup(c) } else { None };
+            let ascii;
+            let inset = if wide.is_some() { 3 } else { 1 };
+            let glyph: [&[u8]; 18] = if let Some(ref rows) = wide {
+                rows.each_ref().map(|row| row.as_slice())
+            } else {
+                ascii = font::glyph(c);
+                ascii.each_ref().map(|row| row.as_slice())
+            };
+            let left = look.margin + column * CELL_W + inset * big;
             // The picture's pixels for one of the glyph's.
             let k = look.scale * big as f32;
             let (x0, y0) = (px(left), px(top));
@@ -775,8 +850,9 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                     for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
                         let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
                         for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
-                            if glyph[gy][gx] {
-                                cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+                            let alpha = glyph[gy][gx];
+                            if alpha != 0 {
+                                cover += f32::from(alpha) / 64.0 * tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
                             }
                         }
                     }
@@ -790,7 +866,6 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                     }
                 }
             }
-            column += cells;
         }
     }
     Picture {

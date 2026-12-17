@@ -3,7 +3,6 @@
 
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 use super::{
@@ -30,10 +29,10 @@ pub(super) fn row(opt: &Opt, selected: bool, edit: Option<usize>) -> Row {
         spans: vec![
             span(
                 LABEL_AT,
-                opt.def.label,
+                super::localized(opt.def.key, opt.def.label, opt.def.about).0,
                 if selected { Tone::Heading } else { Tone::Text },
             ),
-            span(21, opt.text(value), Tone::Value),
+            span(21, super::value_text(&opt.text(value)), Tone::Value),
             span(
                 WHEN_AT,
                 RESET,
@@ -136,8 +135,8 @@ pub(super) fn mouse(s: &mut State) -> bool {
     if !mnk::enabled() {
         return false;
     }
-    // SAFETY: read the held bit of the left button, never the press latch.
-    let down = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0;
+    // Read the held bit of the primary button, never the press latch.
+    let down = mnk::os_button_down(1);
     let held = std::mem::replace(&mut slider.held, down);
     if !slider.dragging && (!down || held) {
         return false;
@@ -161,7 +160,7 @@ fn drag(s: &mut State, column: f32, down: bool) -> bool {
     };
     let o = slider.option;
     let (start, end) = (f32::from(START), f32::from(END));
-    let reset = (f32::from(WHEN_AT)..f32::from(WHEN_AT) + RESET.len() as f32).contains(&column);
+    let reset = (f32::from(WHEN_AT)..f32::from(WHEN_AT) + super::columns(super::tr(RESET)) as f32).contains(&column);
     if !slider.dragging && !reset && !(start..=end).contains(&column) {
         return false;
     }

@@ -8,6 +8,13 @@ the script checks that both executables carry that ID, so an executable left ove
 earlier build or another target folder can never be packaged (v0.4.14 shipped a stale
 vodka.exe that way). It also refuses a checkout with uncommitted changes and versions that
 disagree between the launcher manifests and CHANGELOG.md.
+.PARAMETER PgoProfile
+Optional merged LLVM .profdata file for the Windows runtime. Do not pass -SkipBuild with it.
+
+.PARAMETER ShaderArchive
+Optional pinned v0.7.7 upstream vodka-win64.zip. Use the verified DXIL from that
+archive in the payload so another DXC version cannot cause a false mismatch.
+
 .PARAMETER TargetDir
 Cargo output directory. Defaults to CARGO_TARGET_DIR, then the checkout's target directory.
 The launcher is built into <TargetDir>\launcher.
@@ -34,6 +41,8 @@ Packages a checkout with uncommitted changes, including untracked files (test bu
 [CmdletBinding()]
 param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
+    [string]$PgoProfile,
+    [string]$ShaderArchive,
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$WithLinux,
@@ -174,6 +183,20 @@ if (-not $AllowDirty) {
     }
 }
 
+if ($PgoProfile) {
+    if ($SkipBuild) { throw 'Cannot use -PgoProfile with -SkipBuild.' }
+    $profileFile = Get-Item -LiteralPath $PgoProfile
+    if ($profileFile.PSIsContainer -or $profileFile.Length -eq 0) { throw 'Empty PGO profile.' }
+    $PgoProfile = $profileFile.FullName
+}
+if ($ShaderArchive) {
+    $ShaderArchive = (Get-Item -LiteralPath $ShaderArchive).FullName
+    if ((Get-FileHash -LiteralPath $ShaderArchive -Algorithm SHA256).Hash -ne
+        '33adef9bf127396137a40876e6ff0eae59da65ca95745c61224234db10961971') {
+        throw 'Expected the upstream v0.7.7 vodka-win64.zip.'
+    }
+}
+
 # One version everywhere: the launcher reads its own to offer updates.
 # Supports stable X.Y.Z and SemVer prereleases X.Y.Z-beta.N / X.Y.Z-rc.N (where
 # CHANGELOG.md may already carry the base X.Y.Z section header).
@@ -276,8 +299,12 @@ if ($SkipBuild) {
     # vodka.exe: fat LTO and one codegen unit, as the published builds are.
     Invoke-Build $repo @{
         DXC = $dxc
-        RUSTFLAGS = '-C target-cpu=x86-64-v3'
-        CARGO_ENCODED_RUSTFLAGS = $null
+        RUSTFLAGS = $null
+        CARGO_ENCODED_RUSTFLAGS = if ($PgoProfile) {
+            @('-C', 'target-cpu=x86-64-v3', "-Cprofile-use=$PgoProfile") -join [char]31
+        } else {
+            @('-C', 'target-cpu=x86-64-v3') -join [char]31
+        }
         CARGO_TARGET_DIR = $TargetDir
         CARGO_PROFILE_RELEASE_LTO = 'fat'
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
@@ -450,6 +477,19 @@ try {
 
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if ($ShaderArchive) {
+        $official = [IO.Compression.ZipFile]::OpenRead($ShaderArchive)
+        try {
+            foreach ($name in $shaderFiles.Keys) {
+                if ($name -notlike '*.dxil') { continue }
+                $entry = $official.GetEntry("shader-replace/$name")
+                if (!$entry) { throw "Missing upstream replacement: $name" }
+                $file = Join-Path $payload "shader-replace/$name"
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $file, $true)
+            }
+        } finally { $official.Dispose() }
+    }
+    & (Join-Path $repo 'scripts\verify-shader-pack.ps1') -ShaderDir (Join-Path $payload 'shader-replace')
     $zip = Join-Path $stage $zipName
     $entryNames = @('vodka.exe', 'vodka-launcher.exe') + @($copies.Keys) +
         @($shaderFiles.Keys | ForEach-Object { "shader-replace/$_" })

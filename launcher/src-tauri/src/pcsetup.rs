@@ -28,11 +28,11 @@ include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
 pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 
-// The published v0.7.2 pack is unchanged in v0.7.3. Pin one digest over
-// the sorted release manifest (name, NUL, binary SHA-256), including the
-// guarded variant. Regenerate with bundled_shader_fingerprint when shipping
-// changed replacements. Launcher-only builds never read Cargo's DXC outputs.
-const SHADER_PACK_SHA256: &str = "0fa6e8f72eff21e413135767c7817a0e5c7a4218c5299b8c17e45dd4eca0fbd5";
+// v0.7.7 added 6f225b641c5b0708.compute.dxil (#3739). The signed-off
+// release fingerprint covers the sorted names, NULs and raw SHA-256
+// digests, including the Blackwell variant. Verify the staged files with
+// scripts/verify-shader-pack.ps1 before publishing a new pack.
+const SHADER_PACK_SHA256: &str = "7a4e5a2b98977793435c6bea07a83c7c9da75c30f432205cad1fa90f8831c6d1";
 
 fn shader_fingerprint(dir: &Path, names: &[&str]) -> Result<String> {
     shader_fingerprint_with(dir, names, |_| None)
@@ -280,17 +280,26 @@ fn restore_promoted_sidecars(config: &Config, dir: &Path) -> SidecarRepair {
     restore_promoted_sidecars_checked(dir, PROMOTED_SIDECARS, SHADER_PACK_SHA256, || SelectedRuntime::selected(config))
 }
 
-pub(crate) fn repair_bundled_promoted_sidecars(config: &Config, root: &Path) {
+// A portable configuration can name the bundled directory explicitly.
+// Resolve aliases only if both paths exist; two failed lookups never match.
+fn uses_bundled_shaders(config: &Config, root: &Path) -> bool {
+    let selected = &config.paths.shader_replace;
     let bundled = root.join("shader-replace");
-    if config.paths.shader_replace.as_os_str().is_empty() || config.paths.shader_replace == bundled {
-        restore_promoted_sidecars(config, &bundled);
+    selected.as_os_str().is_empty()
+        || selected == &bundled
+        || matches!((selected.canonicalize(), bundled.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+pub(crate) fn repair_bundled_promoted_sidecars(config: &Config, root: &Path) {
+    if uses_bundled_shaders(config, root) {
+        restore_promoted_sidecars(config, &root.join("shader-replace"));
     }
 }
 
 // Keep the existing foreign-file cleanup separate. Damaged shipped files
 // need to be restored, never offered to the user as safe to delete.
 pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
-    if !config.paths.shader_replace.as_os_str().is_empty() {
+    if !uses_bundled_shaders(config, root) {
         return shaders::check_shader_replace(config, root);
     }
     let dir = root.join("shader-replace");
@@ -409,6 +418,9 @@ pub(crate) struct Facts {
     /// Hardware (non-software) adapters.
     #[cfg(windows)]
     pub(crate) adapters: usize,
+    /// Live scheduling state of the card shown by PC Setup.
+    #[cfg(windows)]
+    pub(crate) hags: Hags,
     #[cfg(windows)]
     pub(crate) ram_gb: f64,
 }
@@ -682,6 +694,43 @@ mod tests {
     }
 
     #[test]
+    fn live_hags_state_wins_over_registry_intent() {
+        for mode in [None, Some(0), Some(1), Some(2), Some(3)] {
+            let on = hags_status(Hags::Enabled, mode);
+            assert_eq!((on.status, on.fix), (Status::Ok, None));
+            assert!(!on.admin && !on.reboot);
+            let unsupported = hags_status(Hags::Unsupported, mode);
+            assert_eq!((unsupported.status, unsupported.fix), (Status::Info, None));
+            assert!(!unsupported.admin && !unsupported.reboot);
+            assert!(unsupported.detail.contains("does not support"));
+
+            let off = hags_status(Hags::Disabled, mode);
+            assert_eq!(off.status, Status::Warn);
+            if mode == Some(2) {
+                assert!(off.detail.contains("restart Windows"));
+                assert!(off.fix.is_none() && !off.admin && !off.reboot);
+            } else {
+                assert_eq!(off.fix, Some("Turn on"));
+                assert!(off.admin && off.reboot);
+            }
+
+            let fallback = hags_status(Hags::Unavailable, mode);
+            assert!(
+                fallback
+                    .detail
+                    .to_ascii_lowercase()
+                    .ends_with("could not be checked.")
+            );
+            assert_eq!(fallback.fix, (mode == Some(1)).then_some("Turn on"));
+            match mode {
+                Some(2) => assert_eq!(fallback.status, Status::Ok),
+                Some(1) => assert_eq!(fallback.status, Status::Warn),
+                _ => assert_eq!(fallback.status, Status::Info),
+            }
+        }
+    }
+
+    #[test]
     fn radeon_does_not_offer_nvidia_fixes() {
         let facts = Facts {
             vendor: 0x1002,
@@ -699,9 +748,15 @@ mod tests {
     fn nvidia_versions_come_from_the_umd_version() {
         // 32.0.15.7216
         let umd = (32u64 << 48) | (15 << 16) | 7216;
-        assert_eq!(nvidia_version(umd), (572, 16));
+        assert_eq!(nvidia_version(umd), Some((572, 16)));
         // 32.0.16.2147 → 621.47
-        assert_eq!(nvidia_version((32u64 << 48) | (16 << 16) | 2147), (621, 47));
+        assert_eq!(
+            nvidia_version((32u64 << 48) | (16 << 16) | 2147),
+            Some((621, 47))
+        );
+        assert_eq!(nvidia_version(0), None);
+        assert_eq!(nvidia_version((15 << 16) | 7242), None);
+        assert_eq!(nvidia_version((32u64 << 48) | (15 << 16) | 10000), None);
     }
 
     #[test]
@@ -1068,7 +1123,11 @@ mod shared_tests {
         fs::remove_file(dir.join("2dc364df5d3278b8.compute.dxil")).unwrap();
         let check = check_shader_replace(&config, temp.path());
         assert!(check.detail.contains("Orphaned") && check.fix.is_none());
-        config.paths.shader_replace = dir;
+        config.paths.shader_replace = dir.clone();
+        assert_eq!(check_shader_replace(&config, temp.path()).status, Status::Warn);
+        let custom = temp.path().join("custom");
+        fs::rename(dir, &custom).unwrap();
+        config.paths.shader_replace = custom;
         assert_eq!(check_shader_replace(&config, temp.path()).status, Status::Ok);
     }
 
@@ -1077,6 +1136,34 @@ mod shared_tests {
     fn bundled_shader_fingerprint() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
         assert_eq!(bundled_fingerprint(&dir).unwrap(), SHADER_PACK_SHA256);
+    }
+
+    #[test]
+    #[ignore = "requires the unpacked v0.7.7 release shader pack"]
+    fn official_shaders_detect_one_changed_byte_even_with_an_explicit_path() {
+        let source = std::env::var_os("VODKA_TEST_SHADER_DIR").map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace"));
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shader-replace");
+        fs::create_dir_all(dir.join("nvidia-od")).unwrap();
+        for name in bundled_names() {
+            fs::copy(source.join(name), dir.join(name)).unwrap();
+        }
+        let mut config = Config::default();
+        for selected in [PathBuf::new(), dir.clone()] {
+            config.paths.shader_replace = selected;
+            let clean = check_shader_replace(&config, temp.path());
+            assert_eq!(clean.status, Status::Ok, "{}", clean.detail);
+            let file = dir.join("6f225b641c5b0708.compute.dxil");
+            let original = fs::read(&file).unwrap();
+            let mut changed = original.clone();
+            changed[0] ^= 1;
+            fs::write(&file, changed).unwrap();
+            let damaged = check_shader_replace(&config, temp.path());
+            assert_eq!(damaged.status, Status::Bad);
+            assert!(damaged.fix.is_none() && damaged.detail.contains("differ"));
+            fs::write(file, original).unwrap();
+        }
     }
 
     #[test]

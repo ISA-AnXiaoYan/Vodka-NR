@@ -2,7 +2,7 @@
 //! row of the performance panel, F9, and of the settings menu, F10), and
 //! alerts in the middle of the top of the picture for problems the player
 //! can fix: the card's memory full, the PC's memory (RAM and pagefile) or
-//! the shared GPU memory nearly gone, and heavy shader compilation in the
+//! the shared GPU memory nearly gone, and a large pipeline backlog in the
 //! world.
 //!
 //! Adapted conceptually from TrustNo1/Darner at revision `04007a3`,
@@ -19,13 +19,13 @@
 //! layer's own atomics, never on the recording threads. Healthy with
 //! `perf_alerts = auto` (the default) nothing is shown, so the present
 //! still reads one flag. An alert shows only after its problem lasted
-//! [`SUSTAIN`] ([`SHADERS_SUSTAIN`] for shader compilation) and clears
+//! [`SUSTAIN`] ([`SHADERS_SUSTAIN`] for pending pipelines) and clears
 //! after [`RECOVER`] without it, so a single slow sample never pops
 //! anything up. While it clears it keeps saying what raised it. After
 //! clearing, only that kind of alert waits out [`COOLDOWN`] before it
 //! can start building up again. The limiter remains live.
 //!
-//! Full memory and compilation count as problems only when they hurt: a
+//! Full memory and a pipeline backlog count as problems only when they hurt: a
 //! card nearly full or a few pipelines queued while the frames keep to
 //! the cap (or to [`UNCAPPED_IMPAIRED`] without one) raise nothing, and
 //! the limiter stays `FPS cap`. Only the card past its budget (Windows
@@ -54,7 +54,7 @@ pub const DISMISS_KEY: &str = "F11";
 pub const TICK: Duration = Duration::from_millis(500);
 /// A memory problem lasts this long before its alert shows.
 pub const SUSTAIN: Duration = Duration::from_secs(5);
-/// Heavy shader compilation lasts this long before its alert shows.
+/// A large pipeline backlog lasts this long before its alert shows.
 pub const SHADERS_SUSTAIN: Duration = Duration::from_secs(3);
 /// An alert clears after its problem is gone this long.
 pub const RECOVER: Duration = Duration::from_secs(3);
@@ -287,7 +287,7 @@ pub enum Diagnosis {
     CpuBound { busy: f32, frame_generation: bool },
 }
 
-/// Classifies `s`: the card's memory, then the PC's, then compilation,
+/// Classifies `s`: the card's memory, then the PC's, then pending pipelines,
 /// the frame cap, and last which of the GPU and the CPU the frames wait on.
 pub fn diagnose(s: &AdvisorSample) -> Diagnosis {
     if vram_full(s) {
@@ -507,7 +507,7 @@ impl Diagnosis {
             Diagnosis::LowMemory { left, shared: true } => {
                 format!("LOW MEMORY ({:.1} GB shared GPU left) - close background apps", gb(left))
             }
-            Diagnosis::CompilingShaders { left } => format!("Compiling shaders ({left} left)"),
+            Diagnosis::CompilingShaders { left } => format!("Preparing pipelines ({left} left)"),
             Diagnosis::FrameCap { cap } if cap >= HIGHEST_CAP => {
                 format!("Capped at {cap} FPS (F10 -> Frame-rate cap)")
             }
@@ -531,16 +531,95 @@ impl Diagnosis {
         }
     }
 
+    // Keep the English summary in diagnostics and logs. Only the menu
+    // and performance panel use the translated text below.
+    fn summary_zh_cn(&self) -> String {
+        match *self {
+            Diagnosis::Measuring => "测量中...".into(),
+            Diagnosis::VramFull { usage, fix } => {
+                let fix = match fix {
+                    VramFix::NeuralRendering => "关闭神经渲染或降低纹理细节",
+                    VramFix::RayReconstruction => "降低纹理细节或关闭光线重建",
+                    VramFix::TextureDetail => "降低纹理细节或调低 DLSS 档位",
+                };
+                match usage {
+                    Some(u) => format!("显存已满 ({:.1}/{:.1} GB) - {fix}", gb(u.used), gb(u.budget)),
+                    None => format!("显存已满 - {fix}"),
+                }
+            }
+            Diagnosis::LowMemory { left, shared } => {
+                let kind = if shared { "共享显存" } else { "内存" };
+                format!("{kind}不足 (剩余 {:.1} GB) - 关闭后台应用", gb(left))
+            }
+            Diagnosis::CompilingShaders { left } => format!("正在准备管线 (剩余 {left} 条)"),
+            Diagnosis::FrameCap { cap } if cap >= HIGHEST_CAP => {
+                format!("已限制为 {cap} FPS (F10 -> 帧率上限)")
+            }
+            Diagnosis::FrameCap { cap } => format!("帧率上限 ({cap} FPS) - 在 F10 中调高上限"),
+            Diagnosis::GpuBound { busy, fix } => {
+                let fix = match fix {
+                    GpuFix::NeuralRendering => "关闭神经渲染或调低 DLSS 档位",
+                    GpuFix::FrameGeneration => "开启帧生成或调低 DLSS 档位",
+                    GpuFix::Resolution => "调低 DLSS 档位或降低分辨率",
+                };
+                format!("GPU (占用率 {busy:.0}%) - {fix}")
+            }
+            Diagnosis::CpuBound { busy, frame_generation } => {
+                let fix = if frame_generation { "关闭后台应用" } else { "开启帧生成" };
+                format!("CPU (GPU 占用率 {busy:.0}%) - {fix}，降低画质无效")
+            }
+        }
+    }
+
+    fn short_zh_cn(&self) -> String {
+        match *self {
+            Diagnosis::Measuring => "-".into(),
+            Diagnosis::VramFull { usage: Some(u), .. } => format!("显存 {:.1}/{:.1} GB", gb(u.used), gb(u.budget)),
+            Diagnosis::VramFull { usage: None, .. } => "显存已满".into(),
+            Diagnosis::LowMemory { left, shared: false } => format!("内存剩余 {:.1} GB", gb(left)),
+            Diagnosis::LowMemory { left, shared: true } => format!("共享显存余 {:.1} GB", gb(left)),
+            Diagnosis::CompilingShaders { left } if left > 999_999 => "管线剩余 999k+".into(),
+            Diagnosis::CompilingShaders { left } => format!("管线剩余 {left} 条"),
+            Diagnosis::FrameCap { cap } => format!("上限 {cap} FPS"),
+            Diagnosis::GpuBound { busy, .. } => format!("GPU 占用率 {busy:.0}%"),
+            Diagnosis::CpuBound { busy, .. } => format!("CPU (GPU {busy:.0}%)"),
+        }
+    }
+
+    fn tip_zh_cn(&self) -> Option<&'static str> {
+        Some(match *self {
+            Diagnosis::Measuring => return None,
+            Diagnosis::VramFull { fix, .. } => match fix {
+                VramFix::NeuralRendering => "关闭神经渲染或降低纹理细节",
+                VramFix::RayReconstruction => "降低纹理细节或关闭光线重建",
+                VramFix::TextureDetail => "降低纹理细节或调低 DLSS 档位",
+            },
+            Diagnosis::LowMemory { .. } => "关闭后台应用",
+            Diagnosis::CompilingShaders { .. } => "等待管线准备完成",
+            Diagnosis::FrameCap { cap } if cap >= HIGHEST_CAP => "已达 F10 最高帧率上限",
+            Diagnosis::FrameCap { .. } => "在 F10 中调高帧率上限",
+            Diagnosis::GpuBound { fix: GpuFix::NeuralRendering, .. } => "关闭神经渲染",
+            Diagnosis::GpuBound { fix: GpuFix::FrameGeneration, .. } => "开启帧生成",
+            Diagnosis::GpuBound { fix: GpuFix::Resolution, .. } => "调低 DLSS 档位或降低分辨率",
+            Diagnosis::CpuBound { frame_generation: false, .. } => "开启帧生成，降低画质无效",
+            Diagnosis::CpuBound { frame_generation: true, .. } => "关闭后台应用",
+        })
+    }
+
     /// The figure for the performance panel's `limiter` row, at most 21
     /// characters.
     pub fn short(&self) -> String {
+        if super::zh_cn() {
+            return self.short_zh_cn();
+        }
         match *self {
             Diagnosis::Measuring => "-".into(),
             Diagnosis::VramFull { usage: Some(u), .. } => format!("VRAM {:.1}/{:.1} GB", gb(u.used), gb(u.budget)),
             Diagnosis::VramFull { usage: None, .. } => "VRAM full".into(),
             Diagnosis::LowMemory { left, shared: false } => format!("RAM {:.1} GB left", gb(left)),
             Diagnosis::LowMemory { left, shared: true } => format!("shared {:.1} GB left", gb(left)),
-            Diagnosis::CompilingShaders { left } => format!("shaders {} left", left.min(99_999)),
+            Diagnosis::CompilingShaders { left } if left > 999_999 => "999k+ pipelines left".into(),
+            Diagnosis::CompilingShaders { left } => format!("{left} pipelines left"),
             Diagnosis::FrameCap { cap } => format!("FPS cap {cap}"),
             Diagnosis::GpuBound { busy, .. } => format!("GPU {busy:.0}% busy"),
             Diagnosis::CpuBound { busy, .. } => format!("CPU (GPU {busy:.0}%)"),
@@ -549,6 +628,9 @@ impl Diagnosis {
 
     /// What helps, for the performance panel, at most 30 characters.
     pub fn tip(&self) -> Option<&'static str> {
+        if super::zh_cn() {
+            return self.tip_zh_cn();
+        }
         Some(match *self {
             Diagnosis::Measuring => return None,
             Diagnosis::VramFull { fix, .. } => match fix {
@@ -615,7 +697,7 @@ pub enum Cause {
 }
 
 /// Which alerts' problems `s` has, by [`AlertKind`], and their figures.
-/// Shader compilation under the startup hold has its own progress bar.
+/// Pipeline preparation under the startup hold has its own progress bar.
 pub fn conditions(s: &AdvisorSample) -> [Option<Cause>; KINDS.len()] {
     let vram = vram_full(s).then_some(Cause::Vram { usage: s.vram, fix: vram_fix(s) });
     // Each cause sustains and recovers independently. A single shared-memory
@@ -805,11 +887,39 @@ pub fn alert_lines(cause: Cause) -> [String; 3] {
             MEMORY_FIX,
         ),
         Cause::Shaders { left } => (
-            format!("COMPILING SHADERS ({left} left) - brief stutters or pop-in until done"),
-            "Tip: Clears automatically; run Shader Preparation in the launcher to avoid this",
+            format!("PREPARING PIPELINES ({left} left) - brief stutters or pop-in possible"),
+            "Tip: The queue clears automatically. Shader Preparation may help on the next run.",
         ),
     };
     [what, fix.to_owned(), format!("{DISMISS_KEY} to dismiss  |  F10 -> HDR & FX -> Perf Alerts to disable")]
+}
+
+fn alert_lines_zh_cn(cause: Cause) -> [String; 3] {
+    let memory_fix = "关闭浏览器或后台应用，或为 Windows 页面文件腾出磁盘空间。";
+    let (what, fix) = match cause {
+        Cause::Vram { usage, fix } => {
+            let figures = usage.map(|u| format!(" ({:.1} / {:.1} GB)", gb(u.used), gb(u.budget))).unwrap_or_default();
+            let action = match fix {
+                VramFix::NeuralRendering => "按 F10 关闭神经渲染、降低纹理细节或调低 DLSS 档位。",
+                VramFix::RayReconstruction => "按 F10 降低纹理细节、关闭光线重建或调低 DLSS 档位。",
+                VramFix::TextureDetail => "按 F10 降低纹理细节、调低 DLSS 档位或降低分辨率。",
+            };
+            (format!("显存即将用尽{figures}，可能掉帧、卡顿或出现纹理模糊。"), action)
+        }
+        Cause::LowCommit { left } => (
+            format!("系统可提交内存仅剩 {:.1} GB，可能严重卡顿或崩溃。", gb(left)),
+            memory_fix,
+        ),
+        Cause::SharedFull { usage } => (
+            format!("共享显存即将用尽 ({:.1} / {:.1} GB)，可能严重卡顿或崩溃。", gb(usage.used), gb(usage.budget)),
+            memory_fix,
+        ),
+        Cause::Shaders { left } => (
+            format!("还有 {left} 条渲染管线待准备，可能短暂卡顿或延迟显示物体。"),
+            "队列会自动清空。下次启动前可在启动器中预先准备着色器。",
+        ),
+    };
+    [what, fix.to_owned(), format!("按 {DISMISS_KEY} 隐藏，在 F10 > HDR 与特效 > 性能提醒 中关闭。")]
 }
 
 /// The alert's panel, for the overlay's top ([`super::show_alert`]).
@@ -819,7 +929,8 @@ pub(super) fn alert_panel(cause: Cause) -> Panel {
         Cause::Shaders { .. } => Tone::Rgb(super::warn_rgb()),
     };
     let tones = [first, Tone::Rgb(super::ok_rgb()), Tone::Dim];
-    let rows = alert_lines(cause)
+    let lines = if super::zh_cn() { alert_lines_zh_cn(cause) } else { alert_lines(cause) };
+    let rows = lines
         .into_iter()
         .zip(tones)
         .map(|(text, tone)| Row { band: Band::Plain, spans: vec![Span { column: 0, text, tone }] })
@@ -828,9 +939,14 @@ pub(super) fn alert_panel(cause: Cause) -> Panel {
 }
 
 fn bar_panel(diagnosis: &Diagnosis) -> Panel {
+    let (label, summary) = if super::zh_cn() {
+        ("瓶颈:", diagnosis.summary_zh_cn())
+    } else {
+        ("Limiter:", diagnosis.summary())
+    };
     let spans = vec![
-        Span { column: 0, text: "Limiter:".into(), tone: Tone::Dim },
-        Span { column: BAR_VALUE_AT, text: diagnosis.summary(), tone: diagnosis.tone() },
+        Span { column: 0, text: label.into(), tone: Tone::Dim },
+        Span { column: BAR_VALUE_AT, text: summary, tone: diagnosis.tone() },
     ];
     Panel { columns: BAR_COLUMNS, rows: vec![Row { band: Band::Plain, spans }] }
 }
@@ -861,7 +977,9 @@ pub fn generation() -> u64 {
 
 /// The settings menu's `Limiter:` row: its text and colour.
 pub fn limiter() -> (String, Tone) {
-    latest().map_or_else(|| ("measuring...".into(), Tone::Dim), |d| (d.summary(), d.tone()))
+    let d = latest().unwrap_or(Diagnosis::Measuring);
+    let text = if super::zh_cn() { d.summary_zh_cn() } else { d.summary() };
+    (text, d.tone())
 }
 
 /// What the alerts' state says for the settings menu; empty with nothing
@@ -869,6 +987,12 @@ pub fn limiter() -> (String, Tone) {
 pub fn status() -> String {
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     match mode() {
+        Mode::Auto if state.alerts.dismissed && super::zh_cn() => {
+            format!("已按 {DISMISS_KEY} 关闭本次游戏的提醒。")
+        }
+        Mode::Always if state.alerts.bar_hidden && super::zh_cn() => {
+            format!("已按 {DISMISS_KEY} 隐藏瓶颈栏，再按一次可显示。")
+        }
         Mode::Auto if state.alerts.dismissed => format!("Alerts dismissed with {DISMISS_KEY} for this session."),
         Mode::Always if state.alerts.bar_hidden => format!("Limiter bar hidden with {DISMISS_KEY}; press it again to show."),
         _ => String::new(),
@@ -1641,7 +1765,7 @@ mod tests {
         let shared = Cause::SharedFull { usage: Usage { used: 15 * GB, budget: 16 * GB } };
         assert!(alert_lines(shared)[0].starts_with("GPU SHARED MEMORY NEARLY FULL (15.0 / 16.0 GB)"));
         let shaders = Cause::Shaders { left: 42 };
-        assert_eq!(alert_lines(shaders)[0], "COMPILING SHADERS (42 left) - brief stutters or pop-in until done");
+        assert_eq!(alert_lines(shaders)[0], "PREPARING PIPELINES (42 left) - brief stutters or pop-in possible");
         // The largest figures still fit the banner.
         let big = Usage { used: 99_999 * GB / 10, budget: 99_999 * GB / 10 };
         for cause in [
@@ -1661,6 +1785,31 @@ mod tests {
     }
 
     #[test]
+    fn chinese_alerts_keep_figures_and_fit() {
+        super::super::with_zh_cn(|| {
+            let big = Usage { used: 9999 * GB, budget: 9999 * GB };
+            for cause in [
+                Cause::Vram { usage: Some(big), fix: VramFix::NeuralRendering },
+                Cause::Vram { usage: None, fix: VramFix::RayReconstruction },
+                Cause::Vram { usage: Some(big), fix: VramFix::TextureDetail },
+                Cause::LowCommit { left: GB },
+                Cause::SharedFull { usage: big },
+                Cause::Shaders { left: u64::MAX },
+            ] {
+                let panel = alert_panel(cause);
+                assert!(panel.rows[2].spans[0].text.contains(DISMISS_KEY));
+                for row in panel.rows {
+                    let line = &row.spans[0].text;
+                    assert!(!line.is_ascii() && super::super::columns(line) <= usize::from(ALERT_COLUMNS), "{line}");
+                }
+            }
+            let bar = bar_panel(&Diagnosis::GpuBound { busy: 96.0, fix: GpuFix::NeuralRendering });
+            assert_eq!(bar.rows[0].spans[0].text, "瓶颈:");
+            assert!(bar.rows[0].spans[1].text.contains("96%"));
+        });
+    }
+
+    #[test]
     fn limiter_texts_fit_the_f9_and_f10_rows() {
         let s = healthy();
         let fix = VramFix::TextureDetail;
@@ -1674,14 +1823,22 @@ mod tests {
         }
         // Figures up to four digits of GB.
         for bytes in [0, GB / 3, 15 * GB, 99 * GB + GB * 9 / 10, 128 * GB, 99_999 * GB / 10] {
-            cases.push(Diagnosis::VramFull { usage: usage(bytes, bytes), fix });
+            for fix in [VramFix::TextureDetail, VramFix::NeuralRendering, VramFix::RayReconstruction] {
+                cases.push(Diagnosis::VramFull { usage: usage(bytes, bytes), fix });
+            }
             cases.push(Diagnosis::LowMemory { left: bytes, shared: false });
             cases.push(Diagnosis::LowMemory { left: bytes, shared: true });
         }
-        cases.extend([1, 42, 99_999, u64::MAX].map(|left| Diagnosis::CompilingShaders { left }));
+        cases.extend([1, 42, 99_999, 999_999, u64::MAX].map(|left| Diagnosis::CompilingShaders { left }));
         cases.extend([20, 30, 40, 60, 240].map(|cap| Diagnosis::FrameCap { cap }));
         cases.push(diagnose(&s));
         for d in cases {
+            use super::super::columns;
+            super::super::with_zh_cn(|| {
+                assert!(columns(&d.summary_zh_cn()) <= SUMMARY_MOST, "{}", d.summary_zh_cn());
+                assert!(columns(&d.short_zh_cn()) <= 21, "{}", d.short_zh_cn());
+                assert!(d.tip_zh_cn().is_none_or(|t| columns(t) <= 30), "{:?}", d.tip_zh_cn());
+            });
             let summary = d.summary();
             // F10 and the bar: "Limiter:" then the summary.
             assert!(summary.chars().count() <= SUMMARY_MOST, "{summary}");
@@ -1700,7 +1857,8 @@ mod tests {
             Diagnosis::VramFull { usage: usage(146 * GB / 10, 148 * GB / 10), fix }.summary(),
             "VRAM FULL (14.6/14.8 GB) - lower Texture detail or DLSS"
         );
-        assert_eq!(Diagnosis::CompilingShaders { left: 42 }.summary(), "Compiling shaders (42 left)");
+        assert_eq!(Diagnosis::CompilingShaders { left: 42 }.summary(), "Preparing pipelines (42 left)");
+        assert_eq!(Diagnosis::CompilingShaders { left: 42 }.short(), "42 pipelines left");
         // Under the highest cap F10 offers, raising it helps; at it, not.
         assert_eq!(Diagnosis::FrameCap { cap: 30 }.summary(), "FPS cap (30 FPS) - raise cap in F10");
         assert_eq!(Diagnosis::FrameCap { cap: 30 }.tip(), Some("raise the cap in F10"));

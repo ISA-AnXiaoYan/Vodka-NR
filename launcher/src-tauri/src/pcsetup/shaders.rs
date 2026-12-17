@@ -143,7 +143,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             },
         );
     }
-    if config.paths.shader_replace.as_os_str().is_empty()
+    if uses_bundled_shaders(config, root)
         && !audit.is_source_tree
         && !audit.missing.is_empty()
     {
@@ -298,7 +298,7 @@ mod tests {
             "build.rs should populate SHIPPED_SHADERS"
         );
         let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("shader-replace");
+        let dir = temp.path().join("custom-shaders");
         fs::create_dir_all(&dir).unwrap();
         let shipped = SHIPPED_SHADERS[0];
         fs::write(dir.join(shipped), b"vodka").unwrap();

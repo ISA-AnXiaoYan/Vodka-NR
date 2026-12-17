@@ -1,5 +1,25 @@
 use super::*;
 
+// Match the launcher's Chinese locale choice, including an explicit script.
+fn simplified_chinese(tag: &str) -> bool {
+    let tag = tag.to_ascii_lowercase();
+    let mut parts = tag.split(['-', '_']);
+    if parts.next() != Some("zh") {
+        return false;
+    }
+    !matches!(parts.next(), Some("hant" | "tw" | "hk" | "mo"))
+}
+
+#[test]
+fn chinese_overlay_locales() {
+    for tag in ["zh", "zh-CN", "zh_SG", "zh-Hans-HK"] {
+        assert!(simplified_chinese(tag));
+    }
+    for tag in ["en", "zh-TW", "zh-HK", "zh-Hant-CN"] {
+        assert!(!simplified_chinese(tag));
+    }
+}
+
 pub(super) const RAW_MOUSE_THREAD: &str = "LARP_MOUSE_RAW_THREAD";
 
 // A manual uninstall can leave the backup and INI beside the restored
@@ -57,16 +77,6 @@ pub(super) fn overlay_theme_env(theme: &config::Theme) -> String {
     parts.join(";")
 }
 
-/// Language the in-game overlay should render its Chinese strings in, taken from the
-/// launcher's own language setting. `auto` (and an empty value) resolves to the system
-/// language, matching what the launcher itself picks on first start.
-pub(super) fn overlay_language(config: &config::Config) -> String {
-    match config.language.trim() {
-        "" | "auto" => crate::config::system_language().unwrap_or_else(|| "en".to_string()),
-        other => other.to_string(),
-    }
-}
-
 /// The `LARP_*` variables `prepare_command` sets (or leaves unset on purpose) from the
 /// launcher's settings. The settings page's own launch keys (`SETTINGS` entries with an `env`,
 /// such as `LARP_RESOLUTION`) are managed too, through [`is_managed_larp_env`].
@@ -82,8 +92,8 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_XESS_PATH",
     "LARP_STREAMLINE_DIR",
     "LARP_MNK_BINDINGS",
+    "LARP_OVERLAY_LANG",
     "LARP_OVERLAY_THEME",
-    "LARP_UI_LANG",
     "LARP_XESS_FG",
     "LARP_MFG_UNLOCKER",
     "LARP_DLSS_PRESET",
@@ -272,8 +282,15 @@ pub(super) fn build(
         if let Some(bindings) = bindings_file {
             child.env("LARP_MNK_BINDINGS", bindings);
         }
+        let language = if config.language == "auto" {
+            config::system_language()
+        } else {
+            Some(config.language.clone())
+        };
+        if language.as_deref().is_some_and(simplified_chinese) {
+            child.env("LARP_OVERLAY_LANG", "zh-CN");
+        }
         child.env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
-        child.env("LARP_UI_LANG", overlay_language(config));
     }
 
     // Balanced looks up Play's warm manifest before checking previously drawn shaders.
@@ -388,6 +405,9 @@ pub(super) fn build(
     // Auto inherits both overrides, including a disabled HID reader. Native
     // wins over SDL in the runtime, so reset that preference when requesting
     // SDL. Auto mode still allows HID fallback if SDL cannot open the pad.
+    // `LARP_SDL` (`0` keeps SDL3.dll unloaded, for triage of a pad crash) is
+    // set by hand and never set or cleared here, as with `LARP_SDL_PATH`:
+    // managing it would clear it before every launch.
     match launch.ds_input {
         PlayStationInput::Auto => {}
         PlayStationInput::Native => {
@@ -496,4 +516,43 @@ pub(super) fn build(
         child.arg("-skipToIIS");
     }
     Ok(child)
+}
+
+#[cfg(all(windows, test))]
+mod sdl_switch_tests {
+    use super::*;
+
+    /// `LARP_SDL=0` rules SDL out of a pad crash from the user's own
+    /// environment: no input mode sets or removes it, and the launcher does
+    /// not clear it as one of its own.
+    #[test]
+    fn larp_sdl_triage_switch_passes_through_every_input_mode() {
+        const KEY: &str = "LARP_SDL";
+        assert!(!is_managed_larp_env(KEY), "{KEY} must reach the game when set by hand");
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("vodka.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for mode in [PlayStationInput::Auto, PlayStationInput::Native, PlayStationInput::Sdl] {
+            config.launch.ds_input = mode;
+            for kind in [Kind::Play, Kind::Shaders] {
+                let child = prepare_command(&config, &root, kind).unwrap();
+                assert!(
+                    !child.get_envs().any(|(key, _)| key.eq_ignore_ascii_case(KEY)),
+                    "{KEY} named by the launch in {mode:?} for {kind:?}"
+                );
+            }
+        }
+    }
 }
